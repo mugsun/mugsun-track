@@ -232,7 +232,7 @@ export async function runSelfCheck(
       "从 '@mugsun/track-web/replay' 引入 replayPlugin 并加入 plugins"
     )
   } else if (o.replayEnabled && (!s.replayTextMasked || !s.replayInputsMasked)) {
-    // 只是 warn，不会 fail：0.3.0 起回放默认录页面文本和输入值原文
+    // 只是 warn，不会 fail：输入值默认遮罩（显式 maskAllInputs:false 才录原文），页面文本默认录原文
     const raw: string[] = []
     if (!s.replayTextMasked) raw.push('未设置 maskTextSelector，页面文本录原文')
     if (!s.replayInputsMasked) raw.push('未设置 maskAllInputs，输入值录原文')

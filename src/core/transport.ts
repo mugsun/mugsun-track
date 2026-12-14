@@ -26,6 +26,11 @@ export interface SendResult {
   ok: boolean
   /** HTTP 状态码；beacon 无状态码、网络层失败、XHR 降级路径为 0 */
   status: number
+  /**
+   * beacon 只表示浏览器已排队发送、服务端是否收到无回执。
+   * 为 true 时调用方不要把这批事件从本地队列删掉：下次启动按 event_id 补发（服务端幂等去重）
+   */
+  unconfirmed?: boolean
 }
 
 /** sendBeacon 硬限制 64KB，留余量取 60KB */
@@ -60,7 +65,7 @@ export class Transport {
 
     if (opts.preferBeacon && this.deps.beacon && byteLength(body) <= BEACON_LIMIT) {
       try {
-        if (this.deps.beacon(this.collectUrl, body)) return { ok: true, status: 0 }
+        if (this.deps.beacon(this.collectUrl, body)) return { ok: true, status: 0, unconfirmed: true }
       } catch {
         // beacon 抛错继续降级
       }

@@ -52,7 +52,8 @@ export function webVitalsPlugin(): TrackPlugin {
           const shift = e as PerformanceEntry & { hadRecentInput?: boolean; value?: number }
           if (!shift.hadRecentInput) cls += shift.value ?? 0
         }
-        metrics.cls = Math.round(cls * 1000) / 1000
+        // CLS 按千分制上报（0.25 → 250）：服务端直方图桶界与性能页还原都按千分制，此前报原值会让 p50 显示成 0.005 假「良好」
+        metrics.cls = Math.round(cls * 1000)
       })
       observe('paint', (entries) => {
         for (const e of entries) {

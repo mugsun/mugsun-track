@@ -10,6 +10,8 @@ export class PageTracker {
   private startedAt: number | null = null
   private running = false
   private current: RouteInfo | null = null
+  /** 本段是否已结算：visibility hidden 已 stop 后 pagehide 再调 stop 返回 null，不多记一条 0ms 的 pageleave 拉低均值 */
+  private settled = false
 
   constructor(
     private nowFn: () => number,
@@ -20,6 +22,7 @@ export class PageTracker {
   start(info: RouteInfo): void {
     this.current = info
     this.accumulated = 0
+    this.settled = false
     this.startedAt = null
     this.running = false
     if (this.isVisible()) {
@@ -36,6 +39,7 @@ export class PageTracker {
   /** 同页回到前台：继续累计（不重置已有时长） */
   resume(): void {
     if (!this.current) return
+    this.settled = false
     if (!this.running) {
       this.startedAt = this.nowFn()
       this.running = true
@@ -52,10 +56,11 @@ export class PageTracker {
 
   /** 结束当前页面段，返回可见时长 ms；无在计时段返回 null（避免重复 pageleave） */
   stop(): number | null {
-    if (!this.current) return null
+    if (!this.current || this.settled) return null
     this.pause()
     const duration = this.accumulated
     this.accumulated = 0
+    this.settled = true
     return duration
   }
 

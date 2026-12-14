@@ -534,12 +534,17 @@ describe('replay 插件', () => {
     expect(allEvents(t.sent).map((e) => e.event)).toContain('biz_event')
   })
 
-  it('record 隐私选项：默认输入值与页面文本录原文；password / data-track-mask / cc-* / one-time-code 始终整块不录；不采 canvas', () => {
+  it('record 隐私选项：默认遮罩输入值、页面文本录原文；password / data-track-mask / cc-* / one-time-code 始终整块不录；不采 canvas', () => {
     const { stub } = setup({ maskSelectors: ['.secret'] })
     expect(stub.calls).toHaveLength(1)
     const opts = stub.calls[0]
-    expect(opts.maskAllInputs).toBe(false)
-    // maskAllInputs=false 时 password 仍由 maskInputOptions 兜底，且整块不录
+    expect(opts.maskAllInputs).toBe(true)
+    // 显式传 false 才录输入原值
+    destroyAllClients()
+    expect(setup({}, { maskAllInputs: false }).stub.calls[0].maskAllInputs).toBe(false)
+    destroyAllClients()
+    setup({ maskSelectors: ['.secret'] })
+    // password 仍由 maskInputOptions 兜底，且整块不录
     expect(opts.maskInputOptions).toEqual({ password: true })
     expect('maskTextSelector' in opts).toBe(false)
     expect(opts.blockSelector).toBe(
@@ -612,18 +617,16 @@ describe('replay 插件', () => {
     expect('maskTextSelector' in stub.calls[0]).toBe(false)
   })
 
-  it('selfCheck：回放未设置 maskTextSelector / maskAllInputs 时 replay 项 warn（不 fail），都设置后 ok', async () => {
+  it('selfCheck：输入默认遮罩、回放未设置 maskTextSelector 时 replay 项 warn（不 fail），都设置后 ok', async () => {
     const plain = setup().t
     const r1 = (await plain.client.selfCheck()).items.find((i) => i.id === 'replay')
     expect(r1?.status).toBe('warn')
     expect(r1?.message).toContain('maskTextSelector')
-    expect(r1?.message).toContain('maskAllInputs')
+    expect(r1?.message).not.toContain('maskAllInputs')
     destroyAllClients()
     const textOnly = setup({}, { maskTextSelector: '*' }).t
     const r2 = (await textOnly.client.selfCheck()).items.find((i) => i.id === 'replay')
-    expect(r2?.status).toBe('warn')
-    expect(r2?.message).not.toContain('maskTextSelector')
-    expect(r2?.message).toContain('maskAllInputs')
+    expect(r2?.status).toBe('ok')
     destroyAllClients()
     const both = setup({}, { maskTextSelector: '*', maskAllInputs: true }).t
     const r3 = (await both.client.selfCheck()).items.find((i) => i.id === 'replay')

@@ -53,9 +53,9 @@ export interface ReplayPluginOptions {
    */
   maskTextSelector?: string | false
   /**
-   * 遮罩所有输入框的值（rrweb maskAllInputs）。默认 false（录原值）；设 true 时所有输入值录成 ***。
-   * 不论取值，password、data-track-mask、银行卡（autocomplete=cc-*）、一次性验证码（autocomplete=one-time-code）
-   * 字段始终整块不录，canvas 始终不录
+   * 遮罩所有输入框的值（rrweb maskAllInputs）。默认 true（所有输入值录成 ***，与 rrweb 自身默认一致）；
+   * 只有接入方显式传 false 才录原值。不论取值，password、data-track-mask、银行卡（autocomplete=cc-*）、
+   * 一次性验证码（autocomplete=one-time-code）字段始终整块不录，canvas 始终不录
    */
   maskAllInputs?: boolean
   /** 测试注入：替代 rrweb.record（不引真实 DOM 录制） */
@@ -265,7 +265,7 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
         forceUpload: () => recorder.forceUpload(),
         flushFinal: () => recorder.flushFinal(),
         textMasked: Boolean(pluginOpts.maskTextSelector),
-        inputsMasked: pluginOpts.maskAllInputs === true
+        inputsMasked: pluginOpts.maskAllInputs !== false
       }
       client.replay = controller
 
@@ -286,10 +286,11 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
           if (destroyed) return
           stopRecord = record({
             emit: (event) => recorder.push(redactReplayUrls(redactMetaHref(event))),
-            // 输入值与页面文本默认录原文（maskAllInputs / maskTextSelector 由接入方开启）；
+            // 输入值默认遮罩（maskAllInputs 默认 true，接入方显式传 false 才录原文）；
+            // 页面文本默认录原文，靠 maskTextSelector 由接入方开启；
             // password 另经 maskInputOptions 兜底；password、data-track-mask、cc-*、one-time-code
             // 与 maskSelectors（本地 + 远端下发合并）整块不录；不采 canvas
-            maskAllInputs: pluginOpts.maskAllInputs === true,
+            maskAllInputs: pluginOpts.maskAllInputs !== false,
             maskInputOptions: { password: true },
             ...(pluginOpts.maskTextSelector
               ? { maskTextSelector: pluginOpts.maskTextSelector }

@@ -310,14 +310,16 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
 // ---------------------------------------------------------------- 共用
 
 function createIsMasked(maskSelectors: string[]): (el: Element) => boolean {
-  const selector = [ALWAYS_MASK, ...maskSelectors].join(', ')
-  return (el: Element): boolean => {
+  // 与 autocapture 同修：固定屏蔽单独判，自定义逐条判，任一非法选择器不拖累其余（含密码框）
+  const safeClosest = (el: Element, selector: string): boolean => {
     try {
       return !!el.closest(selector)
     } catch {
       return false
     }
   }
+  return (el: Element): boolean =>
+    safeClosest(el, ALWAYS_MASK) || maskSelectors.some((sel) => safeClosest(el, sel))
 }
 
 /** element_text 口径照 autocapture：表单字段不取文本，trim + 截断（正常模式 64 / 草稿 128） */

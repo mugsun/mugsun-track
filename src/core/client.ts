@@ -187,6 +187,10 @@ export class TrackClient {
   /** 登出/切换账号：清空登录身份、更换 anonymous_id、轮换会话 */
   reset(): void {
     this.identity.reset()
+    // 上一名用户的地理超属性必须清掉：否则换人后 $session_start 与后续事件还挂着旧坐标（约 11 米精度）
+    this.unregisterSuperProperty('geo_lon')
+    this.unregisterSuperProperty('geo_lat')
+    this.unregisterSuperProperty('geo_acc')
     const sessionKey = `${this.options.storagePrefix}:${this.options.appKey}:session`
     // 持久化的旧会话一并失效：否则未过期的旧会话会被新 SessionManager 从 KV 读回复用，
     // 「轮换会话」落空（多标签页共享同 key，登出即整会话轮换）
@@ -468,7 +472,7 @@ export class TrackClient {
     return base
   }
 
-  private sendBatch(events: TrackEvent[], opts: { preferBeacon: boolean }): Promise<boolean> {
+  private sendBatch(events: TrackEvent[], opts: { preferBeacon: boolean }) {
     const payload: TrackPayload = {
       app_key: this.options.appKey,
       schema_version: SCHEMA_VERSION,
@@ -476,6 +480,6 @@ export class TrackClient {
       sent_at: this.clock.now(),
       events
     }
-    return this.transport.send(payload, opts)
+    return this.transport.sendDetailed(payload, opts)
   }
 }

@@ -67,9 +67,15 @@ export function geoPlugin(pluginOpts: GeoPluginOptions = {}): TrackPlugin {
         SESSION_DONE.add(sessionId)
         void locate()
           .then((fix) => {
-            if (!fix) return
-            const props = asSuper(fix)
-            if (props) client.registerSuperProperties(props)
+            const props = fix ? asSuper(fix) : null
+            if (props) {
+              client.registerSuperProperties(props)
+            } else {
+              // 本会话定位失败/被拒：清掉遗留地理超属性，不让上一份坐标继续挂在后续事件上
+              client.unregisterSuperProperty('geo_lon')
+              client.unregisterSuperProperty('geo_lat')
+              client.unregisterSuperProperty('geo_acc')
+            }
           })
           .catch(() => {
             // 定位 API 异常不影响主采集

@@ -136,7 +136,11 @@ describe('Transport 降级链', () => {
   it('sendDetailed：beacon 成功与网络层失败状态码为 0', async () => {
     const { deps } = makeDeps()
     const t = new Transport('https://t/collect', deps)
-    expect(await t.sendDetailed(payload, { preferBeacon: true })).toEqual({ ok: true, status: 0 })
+    expect(await t.sendDetailed(payload, { preferBeacon: true })).toEqual({
+      ok: true,
+      status: 0,
+      unconfirmed: true
+    })
     const down = new Transport('https://t/collect', {
       fetch: async () => {
         throw new Error('network down')

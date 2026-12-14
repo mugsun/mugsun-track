@@ -21,8 +21,11 @@ export interface EventQueueOptions {
   retryBaseDelay: number
   retryMaxDelay: number
   now: () => number
-  /** 实际发送（payload 组装在 client 完成，这里只传事件数组） */
-  send: (events: TrackEvent[], opts: { preferBeacon: boolean }) => Promise<boolean>
+  /** 实际发送（payload 组装在 client 完成，这里只传事件数组）；返回带 unconfirmed 时表示 beacon 已排队但服务端未确认，事件留存下次补发 */
+  send: (
+    events: TrackEvent[],
+    opts: { preferBeacon: boolean }
+  ) => Promise<boolean | { ok: boolean; unconfirmed?: boolean }>
   onDrop?: (count: number, reason: 'capacity' | 'expired') => void
   log?: (...args: unknown[]) => void
 }
@@ -92,7 +95,9 @@ export class EventQueue {
     this.dropExpired()
     while (this.events.length > 0) {
       const batch = this.events.slice(0, this.opts.maxBatchSize)
-      const ok = await this.opts.send(batch, { preferBeacon: !!flushOpts.preferBeacon })
+      const sent = await this.opts.send(batch, { preferBeacon: !!flushOpts.preferBeacon })
+      const ok = typeof sent === 'boolean' ? sent : sent.ok
+      const unconfirmed = typeof sent === 'object' && !!sent.unconfirmed
       if (!ok) {
         allSent = false
         this.scheduleRetry()
@@ -100,11 +105,15 @@ export class EventQueue {
       }
       const sentIds = new Set(batch.map((e) => e.event_id))
       this.events = this.events.filter((e) => !sentIds.has(e.event_id))
-      try {
-        await this.opts.store.remove(this.opts.appKey, [...sentIds])
-      } catch {
-        // 持久化清理失败仅导致下次启动重发，服务端按 event_id 幂等去重
+      if (!unconfirmed) {
+        try {
+          await this.opts.store.remove(this.opts.appKey, [...sentIds])
+        } catch {
+          // 持久化清理失败仅导致下次启动重发，服务端按 event_id 幂等去重
+        }
       }
+      // unconfirmed（beacon 已排队无回执）：内存里已移除，但持久化里保留整批，
+      // 下次启动 restore 后按原 event_id 补发；服务端已收到则幂等去重，未收到则这次补上
       this.attempts = 0
     }
     return allSent
