@@ -53,11 +53,11 @@ import { createTracker } from '@mugsun/track-web'
 const track = createTracker({
   endpoint: 'https://your-host', // your mugsun-boot backend origin (no path suffix)
   appKey: '<your-app-key>', // created under Tracking > Integration in the admin console
-  release: '1.0.0+c6831aa7' // optional: app release version for filtering error issues
+  release: '1.0.0' // optional: app release version for filtering error issues
 })
 
 // Page views, clicks, element exposure, Web Vitals & JS errors are tracked automatically
-track.track('button_click', { sku: 'item_16076fde' })
+track.track('button_click', { sku: 'sku-1001' })
 ```
 
 Link signed-in users and diagnose setup right in the browser console:
@@ -81,7 +81,7 @@ app.use(MugsunTrack, {
   endpoint: 'https://your-host',
   appKey: '<your-app-key>',
   router,
-  release: '1.0.0+c6831aa7'
+  release: '1.0.0'
 })
 ```
 
@@ -102,7 +102,7 @@ import { replayPlugin } from '@mugsun/track-web/replay'
 const track = createTracker({
   endpoint: 'https://your-host',
   appKey: '<your-app-key>',
-  release: '1.0.0+c6831aa7',
+  release: '1.0.0',
   plugins: [...defaultPlugins(), apiMonitorPlugin(), replayPlugin()]
 })
 ```
@@ -163,15 +163,15 @@ Published with `sideEffects: false`, dual ESM/CJS outputs, and full TypeScript d
 
 ```mermaid
 flowchart LR
-    n_45f18f["Browser App<br/>@mugsun/track-web"]
-    n_b08837["Collect & Config API<br/>mugsun-boot track module"]
-    n_b4c75a[("Analytics DB<br/>mugsun_track")]
-    n_5ab0d0["Admin Console<br/>mugsun-pc Analytics"]
+    sdk["Browser App<br/>@mugsun/track-web"]
+    api["Collect & Config API<br/>mugsun-boot track module"]
+    db[("Analytics DB<br/>mugsun_track")]
+    console["Admin Console<br/>mugsun-pc Analytics"]
 
-    n_45f18f -->|"POST /track/collect & /replay"| n_b08837
-    n_b08837 -.->|"GET /track/config"| n_45f18f
-    n_b08837 --> n_b4c75a
-    n_5ab0d0 -->|"Queries & Replay"| n_b08837
+    sdk -->|"POST /track/collect & /track/replay"| api
+    api -.->|"GET /track/config"| sdk
+    api --> db
+    console -->|"Queries & Replay"| api
 ```
 
 Analytics records are stored in a dedicated `mugsun_track` database isolated from business tables so high-volume ingestion never competes with transactional workloads.
@@ -194,7 +194,7 @@ pnpm typecheck && pnpm test && pnpm build
 | [mugsun-boot](https://github.com/mugsun/mugsun-boot) | `v1.0.0` | Modular Spring Boot 4 backend (RBAC, multi-tenancy, workflow, analytics, GIS, AI, 6 SQL dialects) |
 | [mugsun-pc](https://github.com/mugsun/mugsun-pc) | `v1.0.0` | Vue 3.5 + Vite 7 + Element Plus admin console with dynamic permissions and light/dark themes |
 | [mugsun-core](https://github.com/mugsun/mugsun-core) | `v1.0.0` | Maven Central foundation (BOM + zero-Spring core tool + 16 Spring Boot 4 starters) |
-| **[mugsun-track](https://github.com/mugsun/mugsun-track)** | `v1.0.0` | Self-hosted browser analytics SDK (`@mugsun/track-web`: events, Web Vitals, errors & replay) |
+| **[mugsun-track](https://github.com/mugsun/mugsun-track)** | **`v1.0.0`** | **Self-hosted browser analytics SDK (`@mugsun/track-web`: events, Web Vitals, errors & replay)** |
 | [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.1` | Native uni-app x Vapor UI library for 5 platforms (151 components + 9 scene templates) |
 | [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | Bilingual documentation site [docs.mugsun.com](https://docs.mugsun.com/en/) & `llms.txt` source |
 | [mugsun-skills](https://github.com/mugsun/mugsun-skills) | `v1.0.0` | 11 Agent Skills for AI coding workflows (planning, design, SQL migrations, TDD, patrol & review) |
@@ -203,7 +203,5 @@ pnpm typecheck && pnpm test && pnpm build
 
 ## Contributing & License
 
-- Please read the [Contributing Guide](./CONTRIBUTING.md) before opening a PR. Report security vulnerabilities privately via [SECURITY.md](https://github.com/mugsun/.github/blob/main/SECURITY.md).
+- Please read the [Contributing Guide](./CONTRIBUTING.md#contributing--release-process-english) before opening a PR. Report security vulnerabilities privately via [SECURITY.md](https://github.com/mugsun/.github/blob/main/SECURITY.md).
 - Released under the [MIT License](./LICENSE).
-
-<!-- doc-rev: r1-ea1db327 -->

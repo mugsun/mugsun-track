@@ -53,11 +53,11 @@ import { createTracker } from '@mugsun/track-web'
 const track = createTracker({
   endpoint: 'https://your-host', // mugsun-boot 后端地址，无需附加路径
   appKey: '<your-app-key>', // 在管理后台「埋点分析 → 接入管理」中创建
-  release: '1.0.0+c6831aa7' // 可选：构建版本号，错误问题单可按版本筛选
+  release: '1.0.0' // 可选：构建版本号，错误问题单可按版本筛选
 })
 
 // 页面浏览、点击、元素曝光、Web Vitals 与 JS 错误自动采集
-track.track('button_click', { sku: 'item_16076fde' })
+track.track('button_click', { sku: 'sku-1001' })
 ```
 
 登录态关联与一键接入自检：
@@ -81,7 +81,7 @@ app.use(MugsunTrack, {
   endpoint: 'https://your-host',
   appKey: '<your-app-key>',
   router,
-  release: '1.0.0+c6831aa7'
+  release: '1.0.0'
 })
 ```
 
@@ -102,7 +102,7 @@ import { replayPlugin } from '@mugsun/track-web/replay'
 const track = createTracker({
   endpoint: 'https://your-host',
   appKey: '<your-app-key>',
-  release: '1.0.0+c6831aa7',
+  release: '1.0.0',
   plugins: [...defaultPlugins(), apiMonitorPlugin(), replayPlugin()]
 })
 ```
@@ -163,15 +163,15 @@ SDK 采用可组合的 `TrackPlugin` 架构：6 个基础插件开箱即用，4 
 
 ```mermaid
 flowchart LR
-    n_45f18f["浏览器应用<br/>@mugsun/track-web"]
-    n_b08837["采集与配置接口<br/>mugsun-boot track 模块"]
-    n_b4c75a[("埋点独立库<br/>mugsun_track")]
-    n_5ab0d0["管理后台<br/>mugsun-pc 埋点分析"]
+    sdk["浏览器应用<br/>@mugsun/track-web"]
+    api["采集与配置接口<br/>mugsun-boot track 模块"]
+    db[("埋点独立库<br/>mugsun_track")]
+    console["管理后台<br/>mugsun-pc 埋点分析"]
 
-    n_45f18f -->|"POST /track/collect & /replay"| n_b08837
-    n_b08837 -.->|"GET /track/config"| n_45f18f
-    n_b08837 --> n_b4c75a
-    n_5ab0d0 -->|"分析查询与回放"| n_b08837
+    sdk -->|"POST /track/collect & /track/replay"| api
+    api -.->|"GET /track/config"| sdk
+    api --> db
+    console -->|"分析查询与回放"| api
 ```
 
 埋点数据写入与主业务库物理隔离的 `mugsun_track` 数据库，避免高吞吐埋点写入影响核心业务表性能。
@@ -194,7 +194,7 @@ pnpm typecheck && pnpm test && pnpm build
 | [mugsun-boot](https://github.com/mugsun/mugsun-boot) | `v1.0.0` | Spring Boot 4 模块化后端（权限、多租户、工作流、埋点、GIS、AI，六库方言） |
 | [mugsun-pc](https://github.com/mugsun/mugsun-pc) | `v1.0.0` | Vue 3.5 + Vite 7 + Element Plus 管理后台，动态菜单权限与亮暗双主题 |
 | [mugsun-core](https://github.com/mugsun/mugsun-core) | `v1.0.0` | Maven Central 公共基座（BOM + 零 Spring 工具包 + 16 个 Spring Boot 4 Starter） |
-| **[mugsun-track](https://github.com/mugsun/mugsun-track)** | `v1.0.0` | 自托管浏览器埋点 SDK（`@mugsun/track-web`，行为、Web Vitals、错误与会话回放） |
+| **[mugsun-track](https://github.com/mugsun/mugsun-track)** | **`v1.0.0`** | **自托管浏览器埋点 SDK（`@mugsun/track-web`，行为、Web Vitals、错误与会话回放）** |
 | [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.1` | 原生 uni-app x 蒸汽模式五端 UI 组件库（151 个组件 + 9 套场景模板） |
 | [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | 双语文档站 [docs.mugsun.com](https://docs.mugsun.com/) 与 `llms.txt` 源码 |
 | [mugsun-skills](https://github.com/mugsun/mugsun-skills) | `v1.0.0` | 11 套 Agent Skills 工程化协作技能包（规划、设计、多库迁移、TDD、巡检与审查） |
@@ -205,5 +205,3 @@ pnpm typecheck && pnpm test && pnpm build
 
 - 提交前请阅读[贡献指南](./CONTRIBUTING.md)；安全漏洞请按 [SECURITY.md](https://github.com/mugsun/.github/blob/main/SECURITY.md) 私下报告，切勿开启公开 Issue。
 - 本项目采用 [MIT](./LICENSE) 协议开源。
-
-<!-- doc-rev: r1-ea1db327 -->

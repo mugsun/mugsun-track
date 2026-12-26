@@ -103,18 +103,15 @@ describe('身份与客户端行为', () => {
     expect(events.find((e) => e.event === 'e2')?.props.plan).toBeUndefined()
   })
 
-  it('identify 与 registerSuperProperties 组合：事件同时携带 user_id、公共属性与自定义属性', async () => {
-    const t = createTestClient()
-    t.client.identify(240593)
-    t.client.registerSuperProperties({ batch_tag: 'b_a65c9134' })
-    t.client.track('checkout_submit', { ref_id: 'b71ad071-3a6c-4375-b233-2f893dde8af5' })
-    await t.client.flush()
-    const ev = allEvents(t.sent).find((e) => e.event === 'checkout_submit')
-    expect(ev?.user_id).toBe(240593)
-    expect(ev?.props).toMatchObject({
-      batch_tag: 'b_a65c9134',
-      ref_id: 'b71ad071-3a6c-4375-b233-2f893dde8af5'
-    })
+  it('identify 传入数值型 user_id 经 KV 持久化重启后保持原类型与原值', async () => {
+    const kv = new MemoryKeyValueStore()
+    const t1 = createTestClient({}, { kv })
+    t1.client.identify(240593)
+    const t2 = createTestClient({}, { kv })
+    expect(t2.client.getUserId()).toBe(240593)
+    t2.client.track('page_open')
+    await t2.client.flush()
+    expect(allEvents(t2.sent).find((e) => e.event === 'page_open')?.user_id).toBe(240593)
   })
 
   it('event_id 跨重发稳定：失败后重发同一 event_id', async () => {
