@@ -1,0 +1,98 @@
+{
+  "name": "@mugsun/track-web",
+  "version": "1.0.0",
+  "description": "Lightweight web tracking SDK for mugsun platform — pageview / web-vitals / error / session replay / visual tracking（mugsun 低代码平台 Web 埋点 SDK）",
+  "keywords": [
+    "analytics",
+    "tracking",
+    "web-vitals",
+    "session-replay",
+    "rum",
+    "pageview",
+    "mugsun"
+  ],
+  "homepage": "https://github.com/mugsun/mugsun-track#readme",
+  "bugs": {
+    "url": "https://github.com/mugsun/mugsun-track/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mugsun/mugsun-track.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js",
+      "require": "./dist/core.cjs"
+    },
+    "./vue": {
+      "types": "./dist/vue/index.d.ts",
+      "import": "./dist/vue/index.js",
+      "require": "./dist/vue/index.cjs"
+    },
+    "./replay": {
+      "types": "./dist/replay/index.d.ts",
+      "import": "./dist/replay/index.js",
+      "require": "./dist/replay/index.cjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "typesVersions": {
+    "*": {
+      "vue": [
+        "dist/vue/index.d.ts"
+      ],
+      "core": [
+        "dist/core.d.ts"
+      ],
+      "replay": [
+        "dist/replay/index.d.ts"
+      ]
+    }
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.13",
+    "pnpm": ">=11.11"
+  },
+  "scripts": {
+    "build": "tsup && node scripts/report-size.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "vue": ">=3.2.0"
+  },
+  "peerDependenciesMeta": {
+    "vue": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "happy-dom": "^21.0.4",
+    "prettier": "^3.9.6",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.10",
+    "vue": "^3.5.41"
+  },
+  "dependencies": {
+    "rrweb": "2.1.1"
+  },
+  "packageManager": "pnpm@11.28.2+sha512.755ce2fe3c05bfd7bb412b42aff3c5c55cd38c529c6eca810475497ae36746c571e4b6e1814e6e7e4b97d7ee864b8a0e44673c3b297a50e0ac28771c5ce15d27"
+}

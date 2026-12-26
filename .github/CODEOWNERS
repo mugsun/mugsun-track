@@ -1,0 +1,10 @@
+# 安全与门禁相关文件。默认以 security.yml 中的 gate audit 兜底拦截，改动须经安全复核。
+/scripts/vuln-gate* @mugsun
+/scripts/test_vuln_gate.py @mugsun
+/scripts/gate-audit.py @mugsun
+/scripts/test_gate_audit.py @mugsun
+/scripts/mutate_vuln_gate.py @mugsun
+/.github/workflows/ @mugsun
+/.gitleaks.toml @mugsun
+/.gitleaksignore @mugsun
+/.github/CODEOWNERS @mugsun
