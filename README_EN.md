@@ -195,7 +195,7 @@ pnpm typecheck && pnpm test && pnpm build
 | [mugsun-pc](https://github.com/mugsun/mugsun-pc) | `v1.0.0` | Vue 3.5 + Vite 7 + Element Plus admin console with dynamic permissions and light/dark themes |
 | [mugsun-core](https://github.com/mugsun/mugsun-core) | `v1.0.0` | Maven Central foundation (BOM + zero-Spring core tool + 16 Spring Boot 4 starters) |
 | **[mugsun-track](https://github.com/mugsun/mugsun-track)** | **`v1.0.0`** | **Self-hosted browser analytics SDK (`@mugsun/track-web`: events, Web Vitals, errors & replay)** |
-| [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.1` | Native uni-app x Vapor UI library for 5 platforms (151 components + 9 scene templates) |
+| [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.3` | Native uni-app x Vapor UI library for 5 platforms (151 components + 9 scene templates) |
 | [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | Bilingual documentation site [docs.mugsun.com](https://docs.mugsun.com/en/) & `llms.txt` source |
 | [mugsun-skills](https://github.com/mugsun/mugsun-skills) | `v1.0.0` | 11 Agent Skills for AI coding workflows (planning, design, SQL migrations, TDD, patrol & review) |
 
