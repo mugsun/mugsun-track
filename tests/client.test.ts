@@ -103,6 +103,20 @@ describe('身份与客户端行为', () => {
     expect(events.find((e) => e.event === 'e2')?.props.plan).toBeUndefined()
   })
 
+  it('identify 与 registerSuperProperties 组合：事件同时携带 user_id、公共属性与自定义属性', async () => {
+    const t = createTestClient()
+    t.client.identify(240593)
+    t.client.registerSuperProperties({ batch_tag: 'b_a65c9134' })
+    t.client.track('checkout_submit', { ref_id: 'b71ad071-3a6c-4375-b233-2f893dde8af5' })
+    await t.client.flush()
+    const ev = allEvents(t.sent).find((e) => e.event === 'checkout_submit')
+    expect(ev?.user_id).toBe(240593)
+    expect(ev?.props).toMatchObject({
+      batch_tag: 'b_a65c9134',
+      ref_id: 'b71ad071-3a6c-4375-b233-2f893dde8af5'
+    })
+  })
+
   it('event_id 跨重发稳定：失败后重发同一 event_id', async () => {
     const t = createTestClient({ batchSize: 1 })
     t.state.fail = true
