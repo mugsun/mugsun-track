@@ -1,9 +1,9 @@
 <div align="center">
-  <a href="https://docs.mugsun.com/track/">
+  <a href="https://mugsun.com/track/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://docs.mugsun.com/logo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="https://docs.mugsun.com/logo.svg" />
-      <img src="https://docs.mugsun.com/logo.svg" alt="Mugsun" width="220" />
+      <source media="(prefers-color-scheme: dark)" srcset="https://mugsun.com/logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://mugsun.com/logo.svg" />
+      <img src="https://mugsun.com/logo.svg" alt="Mugsun" width="220" />
     </picture>
   </a>
 
@@ -23,19 +23,21 @@
   <p>
     <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
     &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://docs.mugsun.com/track/">文档</a> ·
+    <a href="https://mugsun.com/track/">文档</a> ·
+    <a href="https://demo.mugsun.com">在线演示</a> ·
     <a href="#30-秒快速上手">快速上手</a> ·
-    <a href="https://docs.mugsun.com/track/plugins">插件指南</a> ·
-    <a href="https://docs.mugsun.com/track/privacy">隐私与合规</a> ·
+    <a href="https://mugsun.com/track/plugins">插件指南</a> ·
+    <a href="https://mugsun.com/track/privacy">隐私与合规</a> ·
+    <a href="https://gitee.com/mugsun/mugsun-track">Gitee 镜像</a> ·
     <a href="./CHANGELOG.md">更新日志</a>
   </p>
 </div>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://docs.mugsun.com/screenshots/track/track-replay-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="https://docs.mugsun.com/readme/track-replay.png" />
-    <img src="https://docs.mugsun.com/readme/track-replay.png" alt="管理后台会话回放" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://mugsun.com/screenshots/track/track-replay-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="https://mugsun.com/readme/track-replay.png" />
+    <img src="https://mugsun.com/readme/track-replay.png" alt="管理后台会话回放" width="100%" />
   </picture>
 </p>
 
@@ -111,7 +113,7 @@ const track = createTracker({
 
 </details>
 
-完整接入指引见[第一个事件](https://docs.mugsun.com/track/first-event)与[安装与初始化](https://docs.mugsun.com/track/install)。
+完整接入指引见[第一个事件](https://mugsun.com/track/first-event)与[安装与初始化](https://mugsun.com/track/install)。
 
 ## 插件架构与采集能力
 
@@ -130,10 +132,10 @@ SDK 采用可组合的 `TrackPlugin` 架构：6 个基础插件开箱即用，4 
 | `visualTrack` | 按需注册 | 圈选规则 | 按管理后台下发的 CSS 选择器规则无埋点上报自定义事件 |
 | `geoPlugin` | 按需注册 | 开关 | 精确地理位置（仅在显式开启并获浏览器授权后采集） |
 
-详见[插件文档](https://docs.mugsun.com/track/plugins)。性能数据在管理后台「性能分析」中的呈现如下：
+详见[插件文档](https://mugsun.com/track/plugins)。性能数据在管理后台「性能分析」中的呈现如下：
 
 <p align="center">
-  <img src="https://docs.mugsun.com/readme/track-perf.png" alt="Web Vitals 性能分析" width="100%" />
+  <img src="https://mugsun.com/readme/track-perf.png" alt="Web Vitals 性能分析" width="100%" />
 </p>
 
 ## 子路径导出与体积预算
@@ -157,7 +159,7 @@ SDK 采用可组合的 `TrackPlugin` 架构：6 个基础插件开箱即用，4 
 | **断网容灾与幂等去重** | 事件先落 IndexedDB，断网或刷新后按指数退避重试；页面切后台或卸载时优先经 `sendBeacon` 冲刷（回放收尾受 44 KB 卸载额度保护）。每条事件携带稳定 `event_id`，服务端幂等去重。 |
 | **供应链与发布可信度** | 通过 npm OIDC Trusted Publishing（`npm publish --provenance` / Sigstore 溯源证明）自动发版，每次 GitHub Release 随附 CycloneDX 1.6 SBOM；每日执行 `osv-scanner`、`pnpm audit` 与 `gitleaks` 扫描。 |
 
-> `appKey` 在浏览器端公开可见，仅用于应用归属标识，不可作为认证密钥使用。完整清单见[隐私与合规](https://docs.mugsun.com/track/privacy)。
+> `appKey` 在浏览器端公开可见，仅用于应用归属标识，不可作为认证密钥使用。完整清单见[隐私与合规](https://mugsun.com/track/privacy)。
 
 ## 数据流架构
 
@@ -196,7 +198,7 @@ pnpm typecheck && pnpm test && pnpm build
 | [mugsun-core](https://github.com/mugsun/mugsun-core) | `v1.0.0` | Maven Central 公共基座（BOM + 零 Spring 工具包 + 16 个 Spring Boot 4 Starter） |
 | **[mugsun-track](https://github.com/mugsun/mugsun-track)** | **`v1.0.0`** | **自托管浏览器埋点 SDK（`@mugsun/track-web`，行为、Web Vitals、错误与会话回放）** |
 | [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.3` | 原生 uni-app x 蒸汽模式五端 UI 组件库（151 个组件 + 9 套场景模板） |
-| [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | 双语文档站 [docs.mugsun.com](https://docs.mugsun.com/) 与 `llms.txt` 源码 |
+| [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | 双语文档站 [mugsun.com](https://mugsun.com/) 与 `llms.txt` 源码 |
 | [mugsun-skills](https://github.com/mugsun/mugsun-skills) | `v1.0.0` | 11 套 Agent Skills 工程化协作技能包（规划、设计、多库迁移、TDD、巡检与审查） |
 
 > ⭐ **100% MIT 开源，无加密包、无商业墙。** 如果这个项目帮你的团队省下了搭建与踩坑时间，欢迎点亮右上角的 **Star**，或在 [Issues](https://github.com/mugsun/mugsun-track/issues) 提出建议与需求。

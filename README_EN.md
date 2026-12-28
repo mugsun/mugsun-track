@@ -1,9 +1,9 @@
 <div align="center">
-  <a href="https://docs.mugsun.com/en/track/">
+  <a href="https://mugsun.com/en/track/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://docs.mugsun.com/logo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="https://docs.mugsun.com/logo.svg" />
-      <img src="https://docs.mugsun.com/logo.svg" alt="Mugsun" width="220" />
+      <source media="(prefers-color-scheme: dark)" srcset="https://mugsun.com/logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://mugsun.com/logo.svg" />
+      <img src="https://mugsun.com/logo.svg" alt="Mugsun" width="220" />
     </picture>
   </a>
 
@@ -23,19 +23,21 @@
   <p>
     <a href="./README.md">简体中文</a> · <strong>English</strong>
     &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://docs.mugsun.com/en/track/">Docs</a> ·
+    <a href="https://mugsun.com/en/track/">Docs</a> ·
+    <a href="https://demo.mugsun.com">Live Demo</a> ·
     <a href="#30-second-quick-start">Quick Start</a> ·
-    <a href="https://docs.mugsun.com/en/track/plugins">Plugins</a> ·
-    <a href="https://docs.mugsun.com/en/track/privacy">Privacy</a> ·
+    <a href="https://mugsun.com/en/track/plugins">Plugins</a> ·
+    <a href="https://mugsun.com/en/track/privacy">Privacy</a> ·
+    <a href="https://gitee.com/mugsun/mugsun-track">Gitee Mirror</a> ·
     <a href="./CHANGELOG.md">Changelog</a>
   </p>
 </div>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://docs.mugsun.com/screenshots/track/track-replay-dark-en.png" />
-    <source media="(prefers-color-scheme: light)" srcset="https://docs.mugsun.com/readme/track-replay-en.png" />
-    <img src="https://docs.mugsun.com/readme/track-replay-en.png" alt="Session Replay in the Mugsun Admin Console" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://mugsun.com/screenshots/track/track-replay-dark-en.png" />
+    <source media="(prefers-color-scheme: light)" srcset="https://mugsun.com/readme/track-replay-en.png" />
+    <img src="https://mugsun.com/readme/track-replay-en.png" alt="Session Replay in the Mugsun Admin Console" width="100%" />
   </picture>
 </p>
 
@@ -111,7 +113,7 @@ const track = createTracker({
 
 </details>
 
-See [First Event](https://docs.mugsun.com/en/track/first-event) and [Install & Setup](https://docs.mugsun.com/en/track/install) for the full walkthrough and option reference.
+See [First Event](https://mugsun.com/en/track/first-event) and [Install & Setup](https://mugsun.com/en/track/install) for the full walkthrough and option reference.
 
 ## Plugin Architecture & Features
 
@@ -130,10 +132,10 @@ The SDK is built around composable `TrackPlugin` units: 6 default-on plugins wor
 | `visualTrack` | Opt-in | Selector rules | Point-and-click custom events driven by CSS selector rules from the admin console |
 | `geoPlugin` | Opt-in | Toggle | Precise browser geolocation (triggers browser permission prompt only when enabled) |
 
-See the [Plugins Guide](https://docs.mugsun.com/en/track/plugins) for registration details. Below is the Web Vitals Performance Analysis view in the admin console:
+See the [Plugins Guide](https://mugsun.com/en/track/plugins) for registration details. Below is the Web Vitals Performance Analysis view in the admin console:
 
 <p align="center">
-  <img src="https://docs.mugsun.com/readme/track-perf-en.png" alt="Web Vitals Performance Analysis" width="100%" />
+  <img src="https://mugsun.com/readme/track-perf-en.png" alt="Web Vitals Performance Analysis" width="100%" />
 </p>
 
 ## Subpath Exports & Gzip Size Budgets
@@ -157,7 +159,7 @@ Published with `sideEffects: false`, dual ESM/CJS outputs, and full TypeScript d
 | **Offline IndexedDB & Beacon Retry** | Events persist in IndexedDB across network drops and reloads with exponential backoff retry; tab hide and page unload flush via `sendBeacon` (44 KB replay unload budget). Stable `event_id` values guarantee idempotent server deduplication. |
 | **Supply-Chain Provenance** | Released to npm via OIDC Trusted Publishing (`npm publish --provenance` / Sigstore attestation) with a CycloneDX 1.6 SBOM on every GitHub Release; continuously scanned by `osv-scanner`, `pnpm audit`, and `gitleaks`. |
 
-> `appKey` is visible in browser code and only identifies the application — never treat it as a secret. See [Privacy & Compliance](https://docs.mugsun.com/en/track/privacy) for the full checklist.
+> `appKey` is visible in browser code and only identifies the application — never treat it as a secret. See [Privacy & Compliance](https://mugsun.com/en/track/privacy) for the full checklist.
 
 ## Data Flow Architecture
 
@@ -196,7 +198,7 @@ pnpm typecheck && pnpm test && pnpm build
 | [mugsun-core](https://github.com/mugsun/mugsun-core) | `v1.0.0` | Maven Central foundation (BOM + zero-Spring core tool + 16 Spring Boot 4 starters) |
 | **[mugsun-track](https://github.com/mugsun/mugsun-track)** | **`v1.0.0`** | **Self-hosted browser analytics SDK (`@mugsun/track-web`: events, Web Vitals, errors & replay)** |
 | [mugsun-uniappx-ui](https://github.com/mugsun/mugsun-uniappx-ui) | `v1.0.3` | Native uni-app x Vapor UI library for 5 platforms (151 components + 9 scene templates) |
-| [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | Bilingual documentation site [docs.mugsun.com](https://docs.mugsun.com/en/) & `llms.txt` source |
+| [mugsun-docs](https://github.com/mugsun/mugsun-docs) | `v1.0.0` | Bilingual documentation site [mugsun.com](https://mugsun.com/en/) & `llms.txt` source |
 | [mugsun-skills](https://github.com/mugsun/mugsun-skills) | `v1.0.0` | 11 Agent Skills for AI coding workflows (planning, design, SQL migrations, TDD, patrol & review) |
 
 > ⭐ **100% MIT open source — no paywalls, no encrypted bundles.** If Mugsun saves your team engineering time, give the repository a **Star** or open an [Issue](https://github.com/mugsun/mugsun-track/issues) with feedback and feature requests.
