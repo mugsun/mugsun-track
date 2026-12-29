@@ -153,7 +153,7 @@ SDK 采用可组合的 `TrackPlugin` 架构：6 个基础插件开箱即用，4 
 
 | 防线 | 默认机制与保障 |
 | --- | --- |
-| **用户同意与浏览器信号** | 默认尊重 `Do Not Track`（`respectDnt: true`），支持按需启用 `Global Privacy Control`（`respectGpc`）；调用 `optOut()` 立即停采并清空待发队列与回放缓冲，`optIn()` 恢复。 |
+| **用户同意与浏览器信号** | 默认尊重 `Do Not Track`（`respectDnt: true`），支持按需启用 `Global Privacy Control`（`respectGpc`）与 PIPL 同意前置门控（`requireConsent: true` 配合 `grantConsent()`）；调用 `optOut()` 立即停采、卸载插件并清空待发队列与回放缓冲，`optIn()` 恢复。 |
 | **会话回放默认脱敏** | 回放默认关闭；开启后 `maskAllInputs: true` 自动遮罩全部输入框。`input[type="password"]`、银行卡（`autocomplete^="cc-"`）、一次性验证码（`autocomplete="one-time-code"`）及 `[data-track-mask]` 永久整块屏蔽，不录 `<canvas>`；支持 `maskTextSelector` 按需遮罩页面文本。 |
 | **敏感字段与 URL 凭证清洗** | `redactSensitiveUrl` 与 `stripStackUrlQuery` 自动清洗 URL 的 `userinfo`、路径参数（`;jsessionid=`）、查询串与 hash 中的令牌/密码/签名/OAuth `code`，覆盖页面路径、来源、点击链接、错误堆栈、接口 URL 及回放 DOM 属性；接口响应体采集内置硬屏蔽登录、令牌与验证码等凭证端点。 |
 | **断网容灾与幂等去重** | 事件先落 IndexedDB，断网或刷新后按指数退避重试；页面切后台或卸载时优先经 `sendBeacon` 冲刷（回放收尾受 44 KB 卸载额度保护）。每条事件携带稳定 `event_id`，服务端幂等去重。 |

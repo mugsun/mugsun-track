@@ -60,8 +60,49 @@ const CREDENTIAL_KEYS = SENSITIVE_KEYS
 
 /** 个人信息类键：仅 apiBodyMaskEnabled 为 true 时替换 ***（默认关，原文上传） */
 const PERSONAL_KEYS = new Set(
-  ['idcard', 'id_card', 'bankcard', 'bank_card', 'phone', 'mobile', 'email'].map(normalizeKey)
+  [
+    'idcard',
+    'id_card',
+    'idcardno',
+    'id_card_no',
+    'idno',
+    'id_no',
+    'idnumber',
+    'id_number',
+    'certno',
+    'cert_no',
+    'cardno',
+    'card_no',
+    'bankcard',
+    'bank_card',
+    'phone',
+    'mobile',
+    'tel',
+    'telephone',
+    'email',
+    'realname',
+    'real_name',
+    'truename',
+    'true_name',
+    'address',
+    'homeaddress',
+    'home_address',
+    'openid',
+    'open_id',
+    'unionid',
+    'union_id',
+    'wechat'
+  ].map(normalizeKey)
 )
+
+/** 中国大陆 11 位手机号与 18 位二代身份证号正则（避免 lookbehind，兼容旧 Safari / WebView） */
+const CN_ID_CARD_RE =
+  /(^|[^\d])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?=$|[^\d])/g
+const CN_MOBILE_RE = /(^|[^\d])(1[3-9]\d{9})(?=$|[^\d])/g
+
+function maskPersonalString(v: string): string {
+  return v.replace(CN_ID_CARD_RE, '$1***').replace(CN_MOBILE_RE, '$1***')
+}
 
 /** 递归深度上限：防环/防病态嵌套打爆栈；超过上限的子树整体替换为 ***（不原样放过） */
 const MASK_DEPTH_LIMIT = 8
@@ -88,6 +129,7 @@ export function looksLikeToken(v: unknown): boolean {
 }
 
 function maskValue(value: unknown, depth: number, personal: boolean): unknown {
+  if (typeof value === 'string') return personal ? maskPersonalString(value) : value
   if (value === null || typeof value !== 'object') return value
   if (depth >= MASK_DEPTH_LIMIT) return '***'
   if (Array.isArray(value)) return value.map((v) => maskValue(v, depth + 1, personal))

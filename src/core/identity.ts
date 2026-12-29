@@ -14,18 +14,28 @@ interface IdentityState {
  */
 export class IdentityManager {
   private state: IdentityState
+  private canPersist: boolean
 
   constructor(
     private kv: KeyValueStore,
-    private storageKey: string
+    private storageKey: string,
+    shouldPersist = true
   ) {
+    this.canPersist = shouldPersist
     const saved = safeParse<IdentityState>(kv.getItem(storageKey))
     if (saved?.a) {
       this.state = { a: saved.a, u: saved.u ?? null }
     } else {
       this.state = { a: uuid(), u: null }
-      this.persist()
+      if (this.canPersist) this.persist()
     }
+  }
+
+  /** 延迟启用持久化（consent 授权 / optIn 后落盘，此前零写入） */
+  enablePersist(): void {
+    if (this.canPersist) return
+    this.canPersist = true
+    this.persist()
   }
 
   get distinctId(): string {
@@ -38,13 +48,13 @@ export class IdentityManager {
 
   identify(userId: string | number): void {
     this.state.u = userId
-    this.persist()
+    if (this.canPersist) this.persist()
   }
 
   /** 登出/切换账号：清空登录身份并更换 anonymous_id，避免串号 */
   reset(): void {
     this.state = { a: uuid(), u: null }
-    this.persist()
+    if (this.canPersist) this.persist()
   }
 
   private persist(): void {

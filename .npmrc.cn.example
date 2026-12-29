@@ -1,0 +1,3 @@
+# 中国大陆 npmmirror 镜像加速模板（按需复制为 .npmrc，勿提交至仓库以免影响海外 CI）
+# cp .npmrc.cn.example .npmrc
+registry=https://registry.npmmirror.com

@@ -63,6 +63,7 @@ export interface ExposureParams {
 }
 
 const OPTOUT_SUFFIX = 'optout'
+const CONSENT_SUFFIX = 'consent'
 
 export class TrackClient {
   readonly options: ResolvedTrackOptions
@@ -78,6 +79,9 @@ export class TrackClient {
   private sampled: boolean
   private disabled: boolean
   private optedOut: boolean
+  private consented: boolean
+  private started = false
+  private prefix: string
   private routePathProvider: (() => string | undefined) | null = null
   private routeListeners = new Set<(info: RouteInfo) => void>()
   private sessionListeners = new Set<(sessionId: string | null) => void>()
@@ -101,6 +105,7 @@ export class TrackClient {
     this.transport = deps.transport
 
     const prefix = `${this.options.storagePrefix}:${this.options.appKey}`
+    this.prefix = prefix
 
     // 远端配置（上次缓存）先落地到 options
     this.remoteConfig = new RemoteConfigManager(
@@ -113,13 +118,15 @@ export class TrackClient {
     this.remoteConfig.applyTo(this.options)
 
     this.optedOut = deps.kv.getItem(`${prefix}:${OPTOUT_SUFFIX}`) === '1'
+    this.consented =
+      !this.options.requireConsent || deps.kv.getItem(`${prefix}:${CONSENT_SUFFIX}`) === '1'
     this.dnt = this.options.respectDnt && (deps.isDnt?.() ?? false)
     this.gpc = this.options.respectGpc && (deps.isGpc?.() ?? false)
     this.ping = deps.ping
     this.selfCheckRunner = deps.selfCheck
-    this.disabled = !this.options.enabled || this.dnt || this.gpc
+    this.disabled = !this.options.enabled || this.dnt || this.gpc || this.optedOut || !this.consented
 
-    this.identity = new IdentityManager(deps.kv, `${prefix}:identity`)
+    this.identity = new IdentityManager(deps.kv, `${prefix}:identity`, !this.disabled)
     this.session = new SessionManager(deps.kv, `${prefix}:session`, this.options.sessionTimeout)
     this.timeEvents = new TimeEventTracker(deps.clock)
     this.sampled = isSampled(
@@ -143,23 +150,7 @@ export class TrackClient {
       log: (...a) => this.log(...a)
     })
 
-    if (!this.disabled) {
-      void this.queue.start()
-      const ctx: PluginContext = {
-        client: this,
-        options: this.options,
-        log: (...a) => this.log(...a)
-      }
-      for (const plugin of this.options.plugins) {
-        try {
-          const teardown = plugin.setup(ctx)
-          if (typeof teardown === 'function') this.teardowns.push(teardown)
-        } catch (err) {
-          this.log(`plugin ${plugin.name} setup failed`, err)
-        }
-      }
-      if (this.options.fetchRemoteConfig) this.remoteConfig.refresh()
-    }
+    if (!this.disabled) this.activate()
   }
 
   /**
@@ -238,6 +229,7 @@ export class TrackClient {
         dnt: this.dnt,
         gpc: this.gpc,
         optedOut: this.optedOut,
+        consented: this.consented,
         sampled: this.sampled,
         queueSize: this.queue.size,
         replayLoaded: this.replay !== null,
@@ -278,17 +270,51 @@ export class TrackClient {
 
   optOut(): void {
     this.optedOut = true
+    if (this.options.requireConsent) {
+      this.consented = false
+      this.kv.removeItem(`${this.prefix}:${CONSENT_SUFFIX}`)
+    }
+    this.recomputeDisabled()
     try {
-      this.kv.setItem(`${this.options.storagePrefix}:${this.options.appKey}:${OPTOUT_SUFFIX}`, '1')
+      this.kv.setItem(`${this.prefix}:${OPTOUT_SUFFIX}`, '1')
     } catch {
       // 存储失败仅影响持久化
     }
+    this.deactivate()
     void this.queue.clearAll()
   }
 
   optIn(): void {
     this.optedOut = false
-    this.kv.removeItem(`${this.options.storagePrefix}:${this.options.appKey}:${OPTOUT_SUFFIX}`)
+    this.consented = true
+    this.kv.removeItem(`${this.prefix}:${OPTOUT_SUFFIX}`)
+    if (this.options.requireConsent) {
+      try {
+        this.kv.setItem(`${this.prefix}:${CONSENT_SUFFIX}`, '1')
+      } catch {
+        // 存储失败仅影响持久化
+      }
+    }
+    this.recomputeDisabled()
+    if (!this.disabled) this.activate()
+  }
+
+  /** PIPL 同意授权：解除 requireConsent 门控并持久化授权态，随后启动队列、插件与远端配置 */
+  grantConsent(): void {
+    this.optedOut = false
+    this.consented = true
+    this.kv.removeItem(`${this.prefix}:${OPTOUT_SUFFIX}`)
+    try {
+      this.kv.setItem(`${this.prefix}:${CONSENT_SUFFIX}`, '1')
+    } catch {
+      // 存储失败仅影响持久化
+    }
+    this.recomputeDisabled()
+    if (!this.disabled) this.activate()
+  }
+
+  hasConsent(): boolean {
+    return this.consented && !this.optedOut
   }
 
   isOptedOut(): boolean {
@@ -367,6 +393,40 @@ export class TrackClient {
   }
 
   destroy(): void {
+    this.deactivate()
+    this.routeListeners.clear()
+    this.exposureDelegate = null
+  }
+
+  // ---------------------------------------------------------------- internal
+
+  private recomputeDisabled(): void {
+    this.disabled =
+      !this.options.enabled || this.dnt || this.gpc || this.optedOut || !this.consented
+  }
+
+  private activate(): void {
+    if (this.started || this.disabled) return
+    this.started = true
+    this.identity.enablePersist()
+    void this.queue.start()
+    const ctx: PluginContext = {
+      client: this,
+      options: this.options,
+      log: (...a) => this.log(...a)
+    }
+    for (const plugin of this.options.plugins) {
+      try {
+        const teardown = plugin.setup(ctx)
+        if (typeof teardown === 'function') this.teardowns.push(teardown)
+      } catch (err) {
+        this.log(`plugin ${plugin.name} setup failed`, err)
+      }
+    }
+    if (this.options.fetchRemoteConfig) this.remoteConfig.refresh()
+  }
+
+  private deactivate(): void {
     for (const fn of this.teardowns.splice(0)) {
       try {
         fn()
@@ -374,12 +434,9 @@ export class TrackClient {
         // teardown 失败忽略
       }
     }
-    this.routeListeners.clear()
-    this.exposureDelegate = null
     this.queue.destroy()
+    this.started = false
   }
-
-  // ---------------------------------------------------------------- internal
 
   private canTrack(): boolean {
     return !this.disabled && !this.optedOut && this.sampled

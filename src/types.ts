@@ -145,6 +145,11 @@ export interface TrackOptions {
   respectDnt?: boolean
   /** 尊重 Global Privacy Control（navigator.globalPrivacyControl），默认 false；设 true 时 GPC 开启即停用 */
   respectGpc?: boolean
+  /**
+   * 同意前置门控（PIPL 合规），默认 false。
+   * 设 true 时，在调用 grantConsent() / optIn() 前零本地存储写入、零插件挂载、零远端配置请求
+   */
+  requireConsent?: boolean
   /** 自动采集屏蔽选择器（与远端下发合并） */
   maskSelectors?: string[]
   /** 回放总开关，默认 false；远端下发 replayEnabled 可开启（下次启动生效）。replay 插件据此常录 */
@@ -225,6 +230,7 @@ export type ResolvedTrackOptions = Required<
     | 'retryMaxDelay'
     | 'respectDnt'
     | 'respectGpc'
+    | 'requireConsent'
     | 'sessionTimeout'
     | 'storagePrefix'
     | 'fetchRemoteConfig'

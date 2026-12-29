@@ -26,6 +26,7 @@ export function resolveOptions(options: TrackOptions): ResolvedTrackOptions {
     retryMaxDelay: options.retryMaxDelay ?? 30000,
     respectDnt: options.respectDnt ?? true,
     respectGpc: options.respectGpc ?? false,
+    requireConsent: options.requireConsent ?? false,
     maskSelectors: [...(options.maskSelectors ?? [])],
     replayEnabled: options.replayEnabled ?? false,
     replaySampleRate: options.replaySampleRate ?? 10,

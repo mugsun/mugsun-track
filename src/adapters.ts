@@ -191,7 +191,12 @@ export function browserContextProvider(release?: string): () => Props {
   // referrer 是完整 URL（可能带 token / code 等），按 URL 敏感参数口径脱敏
   const referrer = redactSensitiveUrl(document.referrer || '')
   const language = navigator.language
-  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  let timezone: string | undefined
+  try {
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  } catch {
+    // 旧版 Android WebView / X5 内核可能不支持 Intl 或抛异常
+  }
   return () => ({
     url_path: window.location.pathname,
     page_title: document.title,

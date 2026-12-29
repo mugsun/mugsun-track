@@ -37,6 +37,8 @@ export interface SelfCheckState {
   /** 浏览器开启 Global Privacy Control 且 respectGpc */
   gpc?: boolean
   optedOut: boolean
+  /** requireConsent 模式下用户是否已授权 */
+  consented?: boolean
   sampled: boolean
   queueSize: number
   replayLoaded: boolean
@@ -72,12 +74,13 @@ export async function runSelfCheck(
     items.push({ id, status, message, fix: status === 'ok' ? '' : fix })
 
   // ---- config
-  const endpointOk = /^https?:\/\/[^/\s]+/i.test(o.endpoint)
+  const isRelativeEndpoint = /^\/(?!\/)[^\s]*$/.test(o.endpoint)
+  const endpointOk = /^https?:\/\/[^/\s]+/i.test(o.endpoint) || isRelativeEndpoint
   add(
     'config.endpoint',
     endpointOk ? 'ok' : 'fail',
-    endpointOk ? `endpoint=${o.endpoint}` : `endpoint 不是合法的 http(s) 地址：${o.endpoint}`,
-    'endpoint 填服务端根地址，如 https://api.example.com（SDK 自动拼 /track/collect）'
+    endpointOk ? `endpoint=${o.endpoint}` : `endpoint 不是合法的 http(s) 地址或同源路径：${o.endpoint}`,
+    'endpoint 填服务端根地址（如 https://api.example.com）或同源前缀（如 /api），SDK 自动拼 /track/collect'
   )
   if (endpointOk && /\/track(\/collect)?$/.test(o.endpoint)) {
     add(
@@ -197,6 +200,13 @@ export async function runSelfCheck(
     )
   } else if (s.optedOut) {
     add('consent', 'warn', '用户已 optOut，SDK 不采集', '用户同意后调用 optIn()')
+  } else if (s.consented === false) {
+    add(
+      'consent',
+      'warn',
+      '等待用户同意（requireConsent=true），SDK 未启动',
+      '用户同意隐私政策后调用 grantConsent()'
+    )
   } else {
     add('consent', 'ok', 'DNT / GPC 未生效、未 optOut')
   }
