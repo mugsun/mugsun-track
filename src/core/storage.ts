@@ -5,7 +5,7 @@ export class MemoryKeyValueStore implements KeyValueStore {
   private map = new Map<string, string>()
 
   getItem(key: string): string | null {
-    return this.map.has(key) ? (this.map.get(key) as string) : null
+    return this.map.get(key) ?? null
   }
 
   setItem(key: string, value: string): void {

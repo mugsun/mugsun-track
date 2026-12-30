@@ -1,10 +1,17 @@
-import { byteLength } from '../../core/utils'
+import { byteLength, uuid, withDefaults } from '../../core/utils'
+
+/** 生成 16 位 URL 安全录制段标识（[a-z0-9_-]），用于跨页/多标签页隔离同一会话下的回放流 */
+function newSegmentId(): string {
+  return uuid().replace(/-/g, '').slice(0, 16).toLowerCase()
+}
 
 /** POST {endpoint}/track/replay 单块协议体（与后端约定） */
 export interface ReplayChunkPayload {
   app_key: string
   session_id: string
-  /** 会话内自增块序号，0 起；切块时分配，丢块留空洞，服务端按 seq 排序组装 */
+  /** 录制段标识：每个录制实例/会话独立生成，隔离多标签页与刷新后的局部 seq */
+  segment_id: string
+  /** 录制段内自增块序号，0 起；切块时分配，丢块留空洞，服务端按 segment_id + seq 组装 */
   seq: number
   event_count: number
   /** payload base64 解码后是否还需 gunzip；false = 明文 JSON 数组（pagehide 收尾块/降级路径） */
@@ -58,6 +65,8 @@ interface OutboxChunk {
 /** 转后台块的编码凭据：gzip 未完成前页面就卸载时，flushFinal 接管其事件同步明文发出并作废凭据 */
 interface PendingUrgent {
   items: BufItem[]
+  sessionId: string
+  segmentId: string
   seq: number
   /** true = 已被 flushFinal 接管，gzip 完成后不得再入 outbox（防双发） */
   superseded: boolean
@@ -75,8 +84,8 @@ export const FINAL_WIRE_BUDGET = 44 * 1024
  * FINAL_WIRE_BUDGET 内，单块总能放进预算。
  */
 export const FINAL_CHUNK_MAX_BYTES = 32 * 1024
-/** 收尾块信封（app_key/session_id/seq/event_count/gzip 等字段名与引号）估算余量 */
-const ENVELOPE_OVERHEAD = 160
+/** 收尾块信封（app_key/session_id/segment_id/seq/event_count/gzip 等字段名与引号）估算余量 */
+const ENVELOPE_OVERHEAD = 200
 /**
  * 普通/后台块单块明文上限（JSON 字节）：服务端 base64 上限 1,442,802 字符（≈1.08MB 原文），
  * gzip 失败降级明文时也不能超；压缩时再受服务端解压上限 4MB 约束，取 1MB 两者都满足。
@@ -132,6 +141,7 @@ export class ReplayRecorder {
   private bufBytes = 0
   private lastTs = 0
   private seq = 0
+  private segmentId = newSegmentId()
   private sessionId: string | null = null
   private sampled = false
   private forced = false
@@ -145,22 +155,25 @@ export class ReplayRecorder {
   private stopped = false
 
   constructor(options: ReplayRecorderOptions) {
-    this.opts = {
-      send: options.send,
-      canRecord: options.canRecord ?? (() => true),
-      chunkIntervalMs: options.chunkIntervalMs ?? 5000,
-      eventsPerChunk: options.eventsPerChunk ?? 50,
-      bufferMaxAge: options.bufferMaxAge ?? 5 * 60 * 1000,
-      bufferMaxBytes: options.bufferMaxBytes ?? 10 * 1024 * 1024,
-      maxRetries: options.maxRetries ?? 3,
-      retryBaseDelay: options.retryBaseDelay ?? 1000,
-      retryMaxDelay: options.retryMaxDelay ?? 30000,
-      appKey: options.appKey,
-      uploadEnabled: options.uploadEnabled,
-      gzip: options.gzip,
-      log: options.log
-    }
-    this.now = options.now ?? (() => Date.now())
+    this.opts = withDefaults<ReplayRecorder['opts']>(
+      {
+        appKey: options.appKey,
+        uploadEnabled: options.uploadEnabled,
+        send: options.send,
+        canRecord: () => true,
+        chunkIntervalMs: 5000,
+        eventsPerChunk: 50,
+        bufferMaxAge: 5 * 60 * 1000,
+        bufferMaxBytes: 10 * 1024 * 1024,
+        maxRetries: 3,
+        retryBaseDelay: 1000,
+        retryMaxDelay: 30000,
+        gzip: undefined,
+        log: undefined
+      },
+      options
+    )
+    this.now = options.now ?? Date.now
   }
 
   /** 开启定时切块（5s 触发：不足 50 的尾巴也切走） */
@@ -201,7 +214,7 @@ export class ReplayRecorder {
 
   /**
    * 会话绑定/轮换/解绑：旧会话若已选中，先把剩余缓冲切为收尾块（走 gzip + 重试管道），
-   * 再重置缓冲与 seq；首绑（null → sid）保留建会话前的录制，归入新会话；
+   * 再重置缓冲、segment_id 与 seq；首绑（null → sid）保留建会话前的录制，归入新会话；
    * sessionId 为 null 表示暂无会话（继续常录，等下次绑定）。
    */
   bindSession(sessionId: string | null, sampled: boolean): void {
@@ -210,8 +223,10 @@ export class ReplayRecorder {
       return
     }
     const rotating = this.sessionId !== null
-    if (rotating && this.selected()) this.cutRemainder()
+    if (rotating && this.selected() && this.buf.length) this.cut(this.buf.length)
     if (rotating) {
+      // 旧会话的后台块继续走编码链，不能被新会话的 pagehide 接管。
+      this.pendingUrgent = []
       this.buf = []
       this.bufBytes = 0
       this.lastTs = 0
@@ -220,6 +235,7 @@ export class ReplayRecorder {
     this.sampled = sampled
     this.forced = false
     this.seq = 0
+    this.segmentId = newSegmentId()
   }
 
   /** $error 钩子：无视采样强制上传本会话（含已录缓冲，即错误发生前的上下文） */
@@ -236,110 +252,92 @@ export class ReplayRecorder {
   flushHidden(): void {
     if (this.stopped || !this.opts.canRecord() || !this.selected()) return
     if (this.buf.length === 0) return
+    const sessionId = this.sessionId as string
+    const segmentId = this.segmentId
     for (const group of splitByBytes(this.takeAll(), CHUNK_MAX_BYTES)) {
-      const token: PendingUrgent = { items: group, seq: this.seq, superseded: false }
+      const token: PendingUrgent = {
+        items: group,
+        sessionId,
+        segmentId,
+        seq: this.seq++,
+        superseded: false
+      }
       this.pendingUrgent.push(token)
       this.enqueue(group, true, token)
     }
   }
 
   /**
-   * pagehide 收尾：全部同步发出，不进重试管道（卸载场景重试无意义），按 seq 顺序：
+   * pagehide 收尾：全部同步发出，不进重试管道：
    * ① outbox 里已压缩好、尚未发出的转后台块，直接 beacon；
    * ② 转后台块 gzip 还没完成的：作废其凭据（gzip 完成后不再入队，防双发），事件改为同步明文发出，
-   *    放得进一块时沿用原 seq，否则重新编号（原 seq 留空洞，播放器跳过）；
+   *    单块放得下沿用原 seq，拆分出来的后续块另行递增 seq；
    * ③ 缓冲剩余事件，明文按 FINAL_CHUNK_MAX_BYTES 拆块。
-   * 所有块合计请求体不超过 FINAL_WIRE_BUDGET（beacon / keepalive 共用约 64KB 额度），
-   * 第一块放不下即停止，其余丢弃并记日志。
+   * 所有块合计请求体不超过 FINAL_WIRE_BUDGET，放不下即停止并记日志。
    */
   flushFinal(): void {
     if (this.stopped || !this.opts.canRecord() || !this.selected()) return
     let budget = FINAL_WIRE_BUDGET
     let dropped = 0
-    let full = false
-    /** 预检：按估算的请求体大小判断还放不放得下；放不下即进入「已满」，后续块都不再编码 */
-    const fits = (estimate: number): boolean => {
-      if (full || estimate > budget) full = true
-      return !full
-    }
-    const fire = (payload: ReplayChunkPayload): void => {
+    const fire = (payload: ReplayChunkPayload) => {
       const wire = byteLength(JSON.stringify(payload))
-      if (full || wire > budget) {
-        full = true
+      if (wire > budget) {
+        budget = 0
         dropped += payload.event_count
         return
       }
       budget -= wire
       try {
         void this.opts.send(payload, { preferBeacon: true }).catch(() => {
-          // beacon 失败不再降级重试：页面正在卸载
+          // 卸载时不重试
         })
       } catch {
-        // 发送实现同步异常忽略
+        // 卸载时不重试
+      }
+    }
+    const plain = (items: BufItem[], sid: string, segmentId: string, firstSeq?: number) => {
+      const groups = splitByBytes(items, FINAL_CHUNK_MAX_BYTES)
+      for (const group of groups) {
+        const raw = group.reduce((n, i) => n + i.len + 1, 1)
+        const estimate =
+          4 * Math.ceil(raw / 3) +
+          byteLength(this.opts.appKey) +
+          byteLength(sid) +
+          byteLength(segmentId) +
+          ENVELOPE_OVERHEAD
+        if (raw > FINAL_CHUNK_MAX_BYTES || estimate > budget) {
+          if (raw <= FINAL_CHUNK_MAX_BYTES) budget = 0
+          dropped += group.length
+          continue
+        }
+        const seq = firstSeq !== undefined ? firstSeq : this.seq++
+        firstSeq = undefined
+        fire({
+          app_key: this.opts.appKey,
+          session_id: sid,
+          segment_id: segmentId,
+          seq,
+          event_count: group.length,
+          gzip: false,
+          payload: base64FromString(this.json(group))
+        })
       }
     }
 
     // ① 已编码未发出的转后台块（在途的队首块不动，避免重复）
-    // 普通块留在 outbox：pagehide 也可能进 bfcache，页面恢复后照常重试
     const inFlight = this.pumping ? this.outbox[0] : undefined
     const ready = this.outbox.filter((c) => c.urgent && c !== inFlight)
     this.outbox = this.outbox.filter((c) => !ready.includes(c))
     for (const c of ready) fire(c.payload)
 
-    // ② gzip 未完成的转后台块：接管为明文
-    const late = this.pendingUrgent.splice(0)
-    for (const token of late) {
+    // ② gzip 未完成的转后台块：接管为同步明文
+    for (const token of this.pendingUrgent.splice(0)) {
       token.superseded = true
-      const groups = splitByBytes(token.items, FINAL_CHUNK_MAX_BYTES)
-      groups.forEach((group, i) => {
-        this.sendPlain(group, groups.length === 1 && i === 0 ? token.seq : this.seq++, fits, fire, (n) => {
-          dropped += n
-        })
-      })
+      plain(token.items, token.sessionId, token.segmentId, token.seq)
     }
-
-    // ③ 缓冲剩余
-    if (this.buf.length > 0) {
-      for (const group of splitByBytes(this.takeAll(), FINAL_CHUNK_MAX_BYTES)) {
-        this.sendPlain(group, this.seq++, fits, fire, (n) => {
-          dropped += n
-        })
-      }
-    }
-    if (dropped > 0) this.log(`replay 收尾超出卸载期发送额度，丢弃 ${dropped} 条事件`)
-  }
-
-  /**
-   * 明文成块交给 fire。先用字节数估算请求体（base64 = 4·⌈n/3⌉ + 信封），预算已满或放不下时
-   * 直接丢弃，不做 base64 和 JSON 拼接（卸载期主线程时间宝贵）；单条超出单块上限的事件
-   * （如大 DOM 全量快照）卸载期无法送达，同样丢弃。
-   */
-  private sendPlain(
-    group: BufItem[],
-    seq: number,
-    fits: (estimate: number) => boolean,
-    fire: (p: ReplayChunkPayload) => void,
-    drop: (n: number) => void
-  ): void {
-    const raw = group.reduce((n, i) => n + i.len, 0) + group.length + 1
-    if (raw > FINAL_CHUNK_MAX_BYTES) {
-      drop(group.length)
-      return
-    }
-    const sid = this.sessionId as string
-    const estimate = 4 * Math.ceil(raw / 3) + byteLength(this.opts.appKey) + byteLength(sid) + ENVELOPE_OVERHEAD
-    if (!fits(estimate)) {
-      drop(group.length)
-      return
-    }
-    fire({
-      app_key: this.opts.appKey,
-      session_id: this.sessionId as string,
-      seq,
-      event_count: group.length,
-      gzip: false,
-      payload: base64FromString(`[${group.map((i) => i.json).join(',')}]`)
-    })
+    // ③ 缓冲剩余：同步明文发走
+    plain(this.takeAll(), this.sessionId as string, this.segmentId)
+    if (dropped) this.log(`replay 收尾超限，丢弃 ${dropped} 条`)
   }
 
   destroy(): void {
@@ -384,11 +382,6 @@ export class ReplayRecorder {
     if (includeRemainder && this.buf.length > 0) this.cut(this.buf.length)
   }
 
-  /** 旧会话收尾：剩余缓冲合成一块（不拆 50，轮换/会话结束场景一次性带走） */
-  private cutRemainder(): void {
-    if (this.buf.length > 0) this.cut(this.buf.length)
-  }
-
   /** 切出 n 条（超过 CHUNK_MAX_BYTES 时再按字节拆块），进编码与发送管道 */
   private cut(n: number): void {
     const items = this.buf.splice(0, n)
@@ -396,93 +389,70 @@ export class ReplayRecorder {
     for (const group of splitByBytes(items, CHUNK_MAX_BYTES)) this.enqueue(group, false)
   }
 
-  /** 一组事件成块：seq 在此时分配；编码串行入链，保证 outbox 顺序与 seq 一致 */
+  private json(items: BufItem[]): string {
+    return `[${items.map((item) => item.json).join(',')}]`
+  }
+
+  /** 切块即锁定 (session_id, segment_id, seq)，编码串行入链，保证 outbox 顺序与 seq 一致 */
   private enqueue(items: BufItem[], urgent: boolean, token?: PendingUrgent): void {
-    const sessionId = this.sessionId as string
-    const seq = this.seq++
-    const jsons = items.map((i) => i.json)
+    const session_id = token?.sessionId ?? (this.sessionId as string)
+    const segment_id = token?.segmentId ?? this.segmentId
+    const seq = token?.seq ?? this.seq++
     this.encodeChain = this.encodeChain
-      .then(() => this.encodeChunk(jsons, sessionId, seq))
-      .then((payload) => {
+      .then(async () => {
+        if (this.stopped || token?.superseded) return
+        const json = this.json(items)
+        let bytes: ArrayBuffer | undefined
+        try {
+          bytes = await this.opts.gzip?.(json)
+        } catch {
+          // 压缩失败走明文
+        }
         if (token) {
-          // 已被 pagehide 接管（明文发出）：丢弃压缩结果，防双发
-          if (token.superseded) return
           this.pendingUrgent = this.pendingUrgent.filter((t) => t !== token)
+          if (token.superseded) return
         }
         if (this.stopped) return
+        const payload: ReplayChunkPayload = {
+          app_key: this.opts.appKey,
+          session_id,
+          segment_id,
+          seq,
+          event_count: items.length,
+          gzip: !!bytes,
+          payload: bytes ? base64FromBytes(new Uint8Array(bytes)) : base64FromString(json)
+        }
         this.outbox.push({ payload, attempts: 0, urgent })
         this.pump()
       })
-      .catch((err) => this.log('replay 切块编码失败', err))
-  }
-
-  private async encodeChunk(
-    jsons: string[],
-    sessionId: string,
-    seq: number
-  ): Promise<ReplayChunkPayload> {
-    const arr = `[${jsons.join(',')}]`
-    let gzip = false
-    let encoded: string
-    if (this.opts.gzip) {
-      try {
-        encoded = base64FromBytes(new Uint8Array(await this.opts.gzip(arr)))
-        gzip = true
-      } catch {
-        // gzip 失败降级明文标记
-        encoded = base64FromString(arr)
-      }
-    } else {
-      encoded = base64FromString(arr)
-    }
-    return {
-      app_key: this.opts.appKey,
-      session_id: sessionId,
-      seq,
-      event_count: jsons.length,
-      gzip,
-      payload: encoded
-    }
+      .catch((err) => this.log('replay 编码失败', err))
   }
 
   /** 串行发送泵：逐块发送，失败按指数退避重试，重试耗尽丢弃后继续下一块 */
-  private pump(): void {
+  private async pump(): Promise<void> {
     if (this.pumping || this.stopped || this.retryTimer) return
-    const head = this.outbox[0]
-    if (!head) return
-    // 门控关闭（optOut/停用）：待发块直接丢弃（对齐 optOut 清空待发语义）
-    if (!this.opts.canRecord()) {
-      this.outbox.shift()
-      this.log(`replay 块 seq=${head.payload.seq} 丢弃（采集已停用）`)
-      this.pump()
-      return
-    }
     this.pumping = true
-    this.opts
-      .send(head.payload, { preferBeacon: head.urgent })
-      .then((ok) => {
-        this.pumping = false
-        if (this.stopped) return
-        if (ok) {
-          this.outbox.shift()
-          this.pump()
-        } else {
-          this.scheduleRetry(head)
+    while (!this.stopped && this.outbox.length) {
+      const head = this.outbox[0]
+      if (this.opts.canRecord()) {
+        let ok = false
+        try {
+          ok = await this.opts.send(head.payload, { preferBeacon: head.urgent })
+        } catch {
+          // 同步抛错和异步失败均进入相同的退避流程
         }
-      })
-      .catch(() => {
-        this.pumping = false
-        if (!this.stopped) this.scheduleRetry(head)
-      })
+        if (!ok && !this.stopped && head.attempts < this.opts.maxRetries) {
+          this.scheduleRetry(head)
+          break
+        }
+        if (!ok) this.log('replay 丢弃', head.payload.seq)
+      }
+      this.outbox.shift()
+    }
+    this.pumping = false
   }
 
   private scheduleRetry(head: OutboxChunk): void {
-    if (head.attempts >= this.opts.maxRetries) {
-      this.outbox.shift()
-      this.log(`replay 块 seq=${head.payload.seq} 重试 ${this.opts.maxRetries} 次仍失败，丢弃`)
-      this.pump()
-      return
-    }
     head.attempts++
     const delay = Math.min(
       this.opts.retryBaseDelay * 2 ** (head.attempts - 1),

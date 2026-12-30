@@ -18,7 +18,10 @@ import {
 import type { TrackOptions, TrackPlugin } from '../src/types'
 import { allEvents, createTestClient, destroyAllClients } from './helpers'
 
-afterEach(() => destroyAllClients())
+afterEach(() => {
+  destroyAllClients()
+  vi.unstubAllGlobals()
+})
 
 // ---------------------------------------------------------------- 测试桩
 
@@ -185,6 +188,7 @@ describe('replay 分块与重试', () => {
     await vi.advanceTimersByTimeAsync(60_000) // 重试耗尽已丢弃，不再有发送
     expect(calls).toHaveLength(4)
     // 丢弃不堵泵：恢复后新块照常发送
+    expect(calls.map((c) => c.payload.seq)).toEqual([0, 0, 0, 0])
     state.fail = false
     for (let i = 50; i < 100; i++) rec.push(fakeEvent(i, i))
     await settle()
@@ -360,7 +364,9 @@ describe('replay 收尾块拆分（pagehide / 转后台）', () => {
       [0, false],
       [1, false]
     ])
-    expect(cap.calls.flatMap((c) => decodeChunk(c.payload).map((e) => e.data.id))).toEqual([0, 1, 2, 3])
+    expect(cap.calls.flatMap((c) => decodeChunk(c.payload).map((e) => e.data.id))).toEqual([
+      0, 1, 2, 3
+    ])
     release()
     await vi.advanceTimersByTimeAsync(0)
     await vi.advanceTimersByTimeAsync(0)
@@ -379,7 +385,13 @@ describe('replay 收尾块拆分（pagehide / 转后台）', () => {
       }
       return cap.send(p, o)
     }
-    const rec = new ReplayRecorder({ appKey: 'app', uploadEnabled: true, send, gzip: fakeGzip, eventsPerChunk: 2 })
+    const rec = new ReplayRecorder({
+      appKey: 'app',
+      uploadEnabled: true,
+      send,
+      gzip: fakeGzip,
+      eventsPerChunk: 2
+    })
     rec.bindSession('s1', true)
     rec.push(fakeEvent(0, 0))
     rec.push(fakeEvent(1, 1)) // 满 2 条切普通块 seq0，发出后一直在途
@@ -641,6 +653,128 @@ describe('replay 插件', () => {
   it('record 可自定义 maskTextSelector', () => {
     const { stub } = setup({}, { maskTextSelector: '.public-ok' })
     expect(stub.calls[0].maskTextSelector).toBe('.public-ok')
+  })
+
+  it('多标签页共享同一 session_id 时各自生成独立 URL 安全 segment_id，局部 seq 从 0 递增互不冲突', async () => {
+    const cap = captureSend()
+    const tab = () => {
+      const stub = stubRecord()
+      const { client } = createTestClient(
+        {
+          appKey: 'seg-test',
+          replayEnabled: true,
+          replaySampleRate: 100,
+          plugins: [
+            replayPlugin({ record: stub.record, send: cap.send, eventsPerChunk: 2, gzip: null })
+          ]
+        },
+        { kv: sharedKv }
+      )
+      return { client, stub }
+    }
+    const { MemoryKeyValueStore } = await import('../src/core/storage')
+    const sharedKv = new MemoryKeyValueStore()
+    const a = tab()
+    const b = tab()
+    const sid = a.client.getSessionId()
+    b.client.track('boot')
+    expect(b.client.peekSessionId()).toBe(sid)
+    for (let i = 0; i < 4; i++) {
+      a.stub.emit(fakeEvent(i, i))
+      b.stub.emit(fakeEvent(i + 10, i))
+    }
+    await settle()
+    const bySeg = new Map<string, number[]>()
+    for (const c of cap.calls) {
+      expect(c.payload.session_id).toBe(sid)
+      expect(c.payload.segment_id).toMatch(/^[a-z0-9_-]{12,16}$/)
+      const list = bySeg.get(c.payload.segment_id) ?? []
+      list.push(c.payload.seq)
+      bySeg.set(c.payload.segment_id, list)
+    }
+    expect(bySeg.size).toBe(2)
+    for (const seqs of bySeg.values()) expect(seqs).toEqual([0, 1])
+
+    // pagehide 同步使用当前 segment_id 与局部 seq 发出，无需异步等锁
+    a.stub.emit(fakeEvent(99, 99))
+    const before = cap.calls.length
+    a.client.replay!.flushFinal()
+    expect(cap.calls).toHaveLength(before + 1)
+    expect(cap.calls[before].preferBeacon).toBe(true)
+    expect(cap.calls[before].payload.seq).toBe(2)
+    expect(bySeg.has(cap.calls[before].payload.segment_id)).toBe(true)
+  })
+
+  it('同会话页面刷新重启后生成新 segment_id 且 seq 归零；重试复用同一 (segment_id, seq)', async () => {
+    const { t, cap, stub } = setup({}, { eventsPerChunk: 1 })
+    t.client.track('boot')
+    const sid = t.client.peekSessionId()
+    cap.state.failTimes = 1
+    stub.emit(fakeEvent(1, 1))
+    await settle()
+    await vi.advanceTimersByTimeAsync(1000)
+    const seg1 = cap.calls[0].payload.segment_id
+    expect(seg1).toMatch(/^[a-z0-9_-]{12,16}$/)
+    expect(cap.calls[1].payload.segment_id).toBe(seg1)
+    expect(cap.calls[0].payload.seq).toBe(0)
+    expect(cap.calls[1].payload.seq).toBe(0)
+    t.client.destroy()
+
+    const next = stubRecord()
+    const { client } = createTestClient(
+      {
+        replayEnabled: true,
+        replaySampleRate: 100,
+        plugins: [replayPlugin({ record: next.record, send: cap.send, gzip: fakeGzip })]
+      },
+      { kv: t.kv }
+    )
+    expect(client.peekSessionId()).toBe(sid)
+    next.emit(fakeEvent(2, 2))
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    next.emit(fakeEvent(3, 3))
+    client.replay!.flushFinal()
+    await settle()
+    const seg2 = cap.calls[2].payload.segment_id
+    expect(seg2).toMatch(/^[a-z0-9_-]{12,16}$/)
+    expect(seg2).not.toBe(seg1)
+    expect(cap.calls[3].payload.segment_id).toBe(seg2)
+    expect(cap.calls.map(({ payload }) => payload.session_id)).toEqual([sid, sid, sid, sid])
+    expect(cap.calls.map(({ payload }) => payload.seq)).toEqual([0, 0, 0, 1])
+    expect(cap.calls.map(({ payload }) => decodeChunk(payload)[0].data.id)).toEqual([1, 1, 2, 3])
+  })
+
+  it('会话轮换刷新 segment_id，旧会话在途后台块仍保留旧 session_id 与旧 segment_id', async () => {
+    let release!: () => void
+    const slowGzip = vi.fn(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          release = () => resolve(new ArrayBuffer(4))
+        })
+    )
+    const cap = captureSend()
+    const rec = new ReplayRecorder({
+      appKey: 'app',
+      uploadEnabled: true,
+      send: cap.send,
+      gzip: slowGzip
+    })
+    rec.bindSession('first', true)
+    rec.push(fakeEvent(1, 1))
+    rec.flushHidden()
+    await Promise.resolve()
+    rec.bindSession('second', true)
+    rec.push(fakeEvent(2, 2))
+    rec.flushFinal()
+    release()
+    await settle()
+    expect(cap.calls).toHaveLength(2)
+    const bySession = new Map(cap.calls.map((c) => [c.payload.session_id, c.payload]))
+    expect(bySession.get('first')!.seq).toBe(0)
+    expect(bySession.get('second')!.seq).toBe(0)
+    expect(bySession.get('first')!.segment_id).not.toBe(bySession.get('second')!.segment_id)
+    rec.destroy()
   })
 
   it('会话轮换：旧会话收尾块先发，新会话缓冲与 seq 重置', async () => {

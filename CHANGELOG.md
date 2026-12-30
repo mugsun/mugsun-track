@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+### 修复与迁移
+
+- 撤回同意后旧恢复、发送与重试任务立即失效，队列读写与清空串行执行
+- 普通 flush 共享在途任务并遵守退避，页面卸载 flushBeacon 不再被在途请求阻塞
+- collect 对齐 OTLP PartialSuccess：200/204 整批终态出队，显式 accepted_ids 优先
+- collect 收到 HTTP 413 按 batchMax 或折半拆批重试，单条仍 413 警告丢弃防卡死
+- 远端停用期在本地允许且已授权时每分钟复查配置，明确重开后自动恢复采集
+- 回放按录制实例生成 16 位 URL 安全 segment_id 隔离多标签页，局部 seq 从 0 递增
+- IndexedDB 队列升至 v2 复合主键 [app_key, event_id]，支持阻塞恢复与断连重建
+- 销毁或停用时成对解绑页面隐藏与卸载监听，dist/core.cjs 纳入 8 KB 体积门禁
+
 ## [1.0.0] - 2026-12-26
 
 `@mugsun/track-web` 首个正式开源版本。

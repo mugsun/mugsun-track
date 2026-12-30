@@ -7,7 +7,7 @@ import type {
 import { createBrowserTransportDeps } from '../../adapters'
 import { isSampled } from '../../core/sampler'
 import { redactSensitiveUrl } from '../../core/utils'
-import { Transport } from '../../core/transport'
+import { Transport, type TransportDeps } from '../../core/transport'
 import { ReplayRecorder, type ReplayChunkPayload } from './recorder'
 
 /**
@@ -167,7 +167,8 @@ export function redactReplayUrls<T>(event: T): T {
     redactNodeTree(e.data.node)
   } else if (e.type === 3 && e.data.source === 0) {
     if (Array.isArray(e.data.adds)) for (const a of e.data.adds) redactNodeTree(a?.node)
-    if (Array.isArray(e.data.attributes)) for (const a of e.data.attributes) redactAttrs(a?.attributes)
+    if (Array.isArray(e.data.attributes))
+      for (const a of e.data.attributes) redactAttrs(a?.attributes)
   }
   return event
 }
@@ -187,24 +188,13 @@ const ALWAYS_BLOCK = [
 ].join(', ')
 
 /** 默认发送：独立 Transport（不复用事件队列）；压缩在 payload 字段级完成，传输层不再二次 gzip */
-function createDefaultSend(options: ResolvedTrackOptions) {
-  const deps = createBrowserTransportDeps()
-  delete deps.gzip
+function createDefaultSend(options: ResolvedTrackOptions, deps: TransportDeps) {
   const getHeaders = (): Record<string, string> => {
     const h = options.headers
     return typeof h === 'function' ? h() : (h ?? {})
   }
   const transport = new Transport(`${options.endpoint}/track/replay`, deps, getHeaders)
-  return (payload: ReplayChunkPayload, opts: { preferBeacon: boolean }): Promise<boolean> =>
-    transport.send(payload, { preferBeacon: opts.preferBeacon })
-}
-
-function createDefaultGzip(): ((body: string) => Promise<ArrayBuffer>) | undefined {
-  if (typeof CompressionStream !== 'function') return undefined
-  return async (body) => {
-    const stream = new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'))
-    return new Response(stream).arrayBuffer()
-  }
+  return transport.send.bind(transport)
 }
 
 /**
@@ -225,11 +215,12 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
       // 总开关关闭则无上传路径：不录（远端开启后下次启动生效）
       if (!options.replayEnabled) return
 
+      const { gzip, ...deps } = createBrowserTransportDeps()
       const recorder = new ReplayRecorder({
         appKey: options.appKey,
         uploadEnabled: options.replayEnabled,
-        send: pluginOpts.send ?? createDefaultSend(options),
-        gzip: pluginOpts.gzip === null ? undefined : (pluginOpts.gzip ?? createDefaultGzip()),
+        send: pluginOpts.send ?? createDefaultSend(options, deps),
+        gzip: pluginOpts.gzip === null ? undefined : (pluginOpts.gzip ?? gzip),
         canRecord: () => client.isEnabled(),
         chunkIntervalMs: pluginOpts.chunkIntervalMs,
         eventsPerChunk: pluginOpts.eventsPerChunk,
@@ -321,5 +312,10 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
   }
 }
 
-export { ReplayRecorder, FINAL_CHUNK_MAX_BYTES, FINAL_WIRE_BUDGET, CHUNK_MAX_BYTES } from './recorder'
+export {
+  ReplayRecorder,
+  FINAL_CHUNK_MAX_BYTES,
+  FINAL_WIRE_BUDGET,
+  CHUNK_MAX_BYTES
+} from './recorder'
 export type { ReplayRecorderOptions } from './recorder'

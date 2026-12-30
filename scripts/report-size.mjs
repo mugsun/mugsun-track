@@ -24,9 +24,9 @@ for (const file of walk('dist').sort()) {
   const gz = gzipSync(buf)
   const line = `${file.padEnd(28)} ${(buf.length / 1024).toFixed(2).padStart(8)} KB  gzip ${(gz.length / 1024).toFixed(2).padStart(7)} KB`
   console.log(line)
-  // 体积门禁：core 入口（纯逻辑零 DOM）gzip ≤ 8KB
-  if (file === 'dist/core.js' && gz.length > CORE_GZIP_LIMIT) {
-    console.error(`core gzip 超限：${(gz.length / 1024).toFixed(2)} KB > 8 KB`)
+  // 体积门禁：core 入口（ESM / CJS，纯逻辑零 DOM）gzip ≤ 8KB
+  if ((file === 'dist/core.js' || file === 'dist/core.cjs') && gz.length > CORE_GZIP_LIMIT) {
+    console.error(`${file} gzip 超限：${(gz.length / 1024).toFixed(2)} KB > 8 KB`)
     failed = true
   }
   // 体积门禁：回放入口（ESM / CJS）gzip ≤ 6KB，且 rrweb 不得被打包进来
@@ -38,7 +38,9 @@ for (const file of walk('dist').sort()) {
     const text = buf.toString('utf8')
     const hit = RRWEB_BUNDLED_MARKERS.find((m) => text.includes(m))
     if (hit) {
-      console.error(`${file} 疑似把 rrweb 打包进来了（命中 ${hit}），rrweb 应保持外部依赖、动态 import`)
+      console.error(
+        `${file} 疑似把 rrweb 打包进来了（命中 ${hit}），rrweb 应保持外部依赖、动态 import`
+      )
       failed = true
     }
   }

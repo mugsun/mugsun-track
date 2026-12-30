@@ -29,42 +29,23 @@ export class SessionManager {
   ) {}
 
   touch(now: number): TouchResult {
-    const saved = this.read()
-    if (!saved) {
-      const session = this.create(now)
-      return { session, isNew: true, expired: null }
+    const saved = this.current()
+    const isNew = !saved || now - saved.lastActivity > this.timeoutMs
+    const session = isNew
+      ? { id: uuid(), startAt: now, lastActivity: now }
+      : { ...saved, lastActivity: now }
+    try {
+      this.kv.setItem(this.storageKey, JSON.stringify(session))
+    } catch {
+      // 写失败时下次 touch 重建
     }
-    if (now - saved.lastActivity > this.timeoutMs) {
-      const session = this.create(now)
-      return { session, isNew: true, expired: saved }
-    }
-    const session: SessionState = { ...saved, lastActivity: now }
-    this.write(session)
-    return { session, isNew: false, expired: null }
+    return { session, isNew, expired: isNew ? saved : null }
   }
 
   /** 只读当前会话（不续期） */
   current(): SessionState | null {
-    return this.read()
-  }
-
-  private create(now: number): SessionState {
-    const session: SessionState = { id: uuid(), startAt: now, lastActivity: now }
-    this.write(session)
-    return session
-  }
-
-  private read(): SessionState | null {
     const s = safeParse<SessionState>(this.kv.getItem(this.storageKey))
     if (!s || typeof s.id !== 'string') return null
     return s
-  }
-
-  private write(session: SessionState): void {
-    try {
-      this.kv.setItem(this.storageKey, JSON.stringify(session))
-    } catch {
-      // 写失败时退化为内存态，下次 touch 重建
-    }
   }
 }

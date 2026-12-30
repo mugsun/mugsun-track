@@ -307,6 +307,131 @@ describe('trackApiError', () => {
 })
 
 describe('createTracker', () => {
+  it('重复挂载、撤回再授权及销毁后仅活动实例接收 pagehide 和 hidden', () => {
+    const create = () =>
+      createTracker({
+        appKey: 'lifecycle',
+        endpoint: 'https://t.example.com',
+        plugins: [],
+        fetchRemoteConfig: false
+      })
+    const old = create()
+    const flushed = vi.spyOn(old, 'flushBeacon')
+    old.destroy()
+    old.destroy()
+    const active = create()
+    const current = vi.spyOn(active, 'flushBeacon')
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const hide = () => {
+      window.dispatchEvent(new Event('pagehide'))
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+    active.optOut()
+    hide()
+    expect(current).not.toHaveBeenCalled()
+    active.optIn()
+    hide()
+    expect(current).toHaveBeenCalledTimes(2)
+    active.destroy()
+    hide()
+    expect(current).toHaveBeenCalledTimes(2)
+    expect(flushed).not.toHaveBeenCalled()
+  })
+
+  it('浏览器入口按逐条回执重试未确认的中间事件', async () => {
+    vi.useFakeTimers()
+    const bodies: string[][] = []
+    vi.stubGlobal('CompressionStream', undefined)
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const batch = JSON.parse(String(init.body)).events as Array<{ event_id: string }>
+      bodies.push(batch.map((e) => e.event_id))
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          data:
+            bodies.length === 1
+              ? { accepted: true, received: 2, accepted_ids: ['c', 'a'] }
+              : { acceptedIds: ['b'] }
+        })
+      )
+    })
+    const client = createTracker({
+      appKey: 'ids',
+      endpoint: 'https://t.example.com',
+      plugins: [],
+      fetchRemoteConfig: false
+    })
+    try {
+      client.getSessionId()
+      for (const id of ['a', 'b', 'c']) client.track('item', {}, { eventId: id })
+      expect(await client.flush()).toBe(false)
+      expect(client.queueSize).toBe(1)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(bodies).toEqual([['a', 'b', 'c'], ['b']])
+      expect(client.queueSize).toBe(0)
+    } finally {
+      client.destroy()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { code: 200, data: { accepted: 0, received: 0, rejected: 2 } },
+    { code: 200, data: { accepted: 1, received: 1, rejected: 1 } },
+    { accepted: 1, received: 1 }
+  ])('collect OTLP PartialSuccess 回执 %j 整批确认出队，不因去重或跳过死循环', async (ack) => {
+    vi.stubGlobal('CompressionStream', undefined)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify(ack)))
+    )
+    const client = createTracker({
+      appKey: 'ack',
+      endpoint: 'https://t.example.com',
+      plugins: [],
+      fetchRemoteConfig: false
+    })
+    client.getSessionId()
+    client.track('first')
+    client.track('second')
+    expect(await client.flush()).toBe(true)
+    expect(client.queueSize).toBe(0)
+    client.destroy()
+  })
+
+  it('浏览器入口收到 HTTP 413 batchMax 时自动拆批完成送达', async () => {
+    const batches: string[][] = []
+    vi.stubGlobal('CompressionStream', undefined)
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const batch = JSON.parse(String(init.body)).events as Array<{ event_id: string }>
+      batches.push(batch.map((e) => e.event_id))
+      if (batch.length > 2) {
+        return new Response(
+          JSON.stringify({ code: 413, data: { accepted: 0, received: 0, batchMax: 2 } }),
+          { status: 413 }
+        )
+      }
+      return new Response(
+        JSON.stringify({ code: 200, data: { accepted: batch.length, received: batch.length } })
+      )
+    })
+    const client = createTracker({
+      appKey: 'split-413',
+      endpoint: 'https://t.example.com',
+      plugins: [],
+      fetchRemoteConfig: false
+    })
+    try {
+      client.getSessionId()
+      for (const id of ['a', 'b', 'c']) client.track('item', {}, { eventId: id })
+      expect(await client.flush()).toBe(true)
+      expect(batches).toEqual([['a', 'b', 'c'], ['a', 'b'], ['c']])
+      expect(client.queueSize).toBe(0)
+    } finally {
+      client.destroy()
+    }
+  })
+
   it.each(['https://t.example.com/', 'https://t.example.com//', ' https://t.example.com/ '])(
     'endpoint %j 末尾斜杠/空白：collect、config、selfCheck ping 都不出现 //track',
     async (endpoint) => {

@@ -10,7 +10,7 @@
     "verbatimModuleSyntax": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
-    "useDefineForClassFields": true,
+    "useDefineForClassFields": false,
     "skipLibCheck": true
   },
   "include": ["src", "tests", "tsup.config.ts", "vitest.config.ts"]

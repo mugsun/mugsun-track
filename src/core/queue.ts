@@ -1,9 +1,5 @@
 import type { QueueStore, TrackEvent } from '../types'
-
-/** fire-and-forget 持久化调用：失败静默（队列仍在内存，最坏情况是重发，服务端幂等兜底） */
-function ignore(p: Promise<unknown>): void {
-  p.catch(() => {})
-}
+import type { SendResult } from './transport'
 
 export interface EventQueueOptions {
   appKey: string
@@ -21,11 +17,13 @@ export interface EventQueueOptions {
   retryBaseDelay: number
   retryMaxDelay: number
   now: () => number
+  /** 当前同意与本地采集策略，跨异步边界重新检查 */
+  canSend?: () => boolean
   /** 实际发送（payload 组装在 client 完成，这里只传事件数组）；返回带 unconfirmed 时表示 beacon 已排队但服务端未确认，事件留存下次补发 */
   send: (
     events: TrackEvent[],
-    opts: { preferBeacon: boolean }
-  ) => Promise<boolean | { ok: boolean; unconfirmed?: boolean }>
+    opts: { preferBeacon: boolean; canSend: () => boolean }
+  ) => Promise<boolean | (Partial<SendResult> & { ok: boolean })>
   onDrop?: (count: number, reason: 'capacity' | 'expired') => void
   log?: (...args: unknown[]) => void
 }
@@ -39,32 +37,48 @@ export class EventQueue {
   private events: TrackEvent[] = []
   private inflight: Promise<boolean> | null = null
   private attempts = 0
-  private started = false
+  private batchLimit: number
+  // 独立队列在 start 前仍可手动冲刷；destroy 后必须重新 start。
+  private started?: boolean
+  private consentEpoch = 0
+  private writes = Promise.resolve()
+  private clearing?: Promise<void>
   private intervalTimer: ReturnType<typeof setInterval> | null = null
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private restorePromise: Promise<void> | null = null
 
-  constructor(private opts: EventQueueOptions) {}
+  constructor(private opts: EventQueueOptions) {
+    this.batchLimit = Math.max(1, opts.maxBatchSize)
+  }
+
+  private current(epoch: number): boolean {
+    return this.started !== false && epoch === this.consentEpoch && this.opts.canSend?.() !== false
+  }
 
   /** 启动：恢复持久化事件（去重、超龄丢弃、容量裁剪）后立即尝试补发，并开启定时冲刷 */
   start(): Promise<void> {
     if (this.started) return this.restorePromise ?? Promise.resolve()
     this.started = true
-    this.restorePromise = this.restore().then(() => {
-      if (this.events.length > 0) void this.flush()
-    })
+    const epoch = this.consentEpoch
+    const restore = this.restore(epoch)
+      .then(() => {
+        if (this.current(epoch) && this.events.length > 0) void this.flush()
+      })
+      .finally(() => {
+        if (this.restorePromise === restore) this.restorePromise = null
+      })
+    this.restorePromise = restore
     this.intervalTimer = setInterval(() => void this.flush(), this.opts.flushInterval)
-    return this.restorePromise
+    return restore
   }
 
   add(event: TrackEvent): void {
+    if (!this.current(this.consentEpoch)) return
     if (this.events.length >= this.opts.capacity) {
-      const dropped = this.events.shift()
-      if (dropped) ignore(this.opts.store.remove(this.opts.appKey, [dropped.event_id]))
-      this.opts.onDrop?.(1, 'capacity')
+      this.drop(this.events.splice(0, 1), 'capacity')
     }
     this.events.push(event)
-    ignore(this.opts.store.put(this.opts.appKey, [event]))
+    this.persist((store, key) => store.put(key, [event]))
     if (this.events.length >= this.opts.batchSize) void this.flush()
   }
 
@@ -73,50 +87,73 @@ export class EventQueue {
   }
 
   /** 冲刷：成功则移除已发事件；失败按指数退避安排补发。返回是否全部发完 */
-  async flush(flushOpts: { preferBeacon?: boolean } = {}): Promise<boolean> {
-    // 有进行中的冲刷时等它落地再冲一轮（期间可能又来了新事件）
-    if (this.inflight) {
-      await this.inflight.catch(() => false)
-      if (this.events.length === 0) return true
+  flush({ preferBeacon = false }: { preferBeacon?: boolean } = {}): Promise<boolean> {
+    const epoch = this.consentEpoch
+    // 页面卸载/隐藏冲刷绝不被退避窗口或在途普通 fetch 阻塞，立即同步尝试 sendBeacon 兜底。
+    if (preferBeacon) {
+      return this.doFlush(true, () => this.current(epoch))
     }
-    const p = this.doFlush(flushOpts)
-    this.inflight = p
-    try {
-      return await p
-    } finally {
-      if (this.inflight === p) this.inflight = null
-    }
+    if (this.inflight) return this.inflight
+    if (this.retryTimer !== null) return Promise.resolve(false)
+    const task = this.doFlush(false, () => this.current(epoch)).finally(() => {
+      if (this.inflight === task) this.inflight = null
+    })
+    this.inflight = task
+    return task
   }
 
-  private async doFlush(flushOpts: { preferBeacon?: boolean }): Promise<boolean> {
-    let allSent = true
-    if (this.restorePromise) await this.restorePromise
-    if (this.events.length === 0) return true
+  private async doFlush(preferBeacon: boolean, canSend: () => boolean): Promise<boolean> {
+    if (!preferBeacon && this.restorePromise) await this.restorePromise
+    if (!canSend()) return this.events.length === 0
     this.dropExpired()
+    let limit = this.batchLimit
     while (this.events.length > 0) {
-      const batch = this.events.slice(0, this.opts.maxBatchSize)
-      const sent = await this.opts.send(batch, { preferBeacon: !!flushOpts.preferBeacon })
-      const ok = typeof sent === 'boolean' ? sent : sent.ok
-      const unconfirmed = typeof sent === 'object' && !!sent.unconfirmed
-      if (!ok) {
-        allSent = false
-        this.scheduleRetry()
-        break
+      if (!canSend()) return false
+      const batch = this.events.slice(0, limit)
+      const sent = await this.opts.send(batch, { preferBeacon, canSend }).catch(() => false)
+      if (!canSend()) return false
+      const { ok, status, acceptedIds, batchMax, unconfirmed } =
+        typeof sent === 'boolean' ? { ok: sent } : sent
+      if (!ok && status === 413) {
+        if (batch.length <= 1) {
+          this.events = this.events.filter((e) => e !== batch[0])
+          await this.remove(batch)
+          this.opts.log?.('dropped 1 event (413)')
+          limit = this.batchLimit
+          continue
+        }
+        const max = Number.isInteger(batchMax) && batchMax! > 0 ? batchMax! : 0
+        if (max && max < this.batchLimit) this.batchLimit = max
+        limit = max && max < batch.length ? max : Math.floor(batch.length / 2)
+        continue
       }
-      const sentIds = new Set(batch.map((e) => e.event_id))
-      this.events = this.events.filter((e) => !sentIds.has(e.event_id))
-      if (!unconfirmed) {
-        try {
-          await this.opts.store.remove(this.opts.appKey, [...sentIds])
-        } catch {
-          // 持久化清理失败仅导致下次启动重发，服务端按 event_id 幂等去重
+      if (!ok || (acceptedIds !== undefined && !Array.isArray(acceptedIds))) {
+        return this.scheduleRetry(canSend)
+      }
+      let confirmed = batch
+      if (acceptedIds !== undefined) {
+        const ids = new Set(acceptedIds)
+        confirmed = batch.filter((e) => ids.has(e.event_id))
+        if (
+          !confirmed.length ||
+          ids.size !== acceptedIds.length ||
+          confirmed.length !== ids.size ||
+          new Set(confirmed.map((e) => e.event_id)).size !== ids.size
+        ) {
+          return this.scheduleRetry(canSend)
         }
       }
+      const removed = new Set(confirmed)
+      this.events = this.events.filter((e) => !removed.has(e))
+      if (!unconfirmed) await this.remove(confirmed)
       // unconfirmed（beacon 已排队无回执）：内存里已移除，但持久化里保留整批，
       // 下次启动 restore 后按原 event_id 补发；服务端已收到则幂等去重，未收到则这次补上
-      this.attempts = 0
+      if (!canSend()) return false
+      if (confirmed.length < batch.length) return this.scheduleRetry(canSend)
+      limit = this.batchLimit
+      this.resetRetry()
     }
-    return allSent
+    return true
   }
 
   /** 卸载/隐藏场景：beacon 优先冲刷 */
@@ -125,66 +162,83 @@ export class EventQueue {
   }
 
   /** 清空（optOut 时调用）：内存与持久化一并清除 */
-  async clearAll(): Promise<void> {
+  clearAll(): Promise<void> {
+    this.invalidate()
     this.events = []
-    try {
-      await this.opts.store.clear(this.opts.appKey)
-    } catch {
-      // 存储不可用则仅清内存
-    }
+    // 已进入存储的旧操作必须先完成。clear 不因再授权失效，新写入只能排在其后。
+    this.clearing = this.writes.then(() => this.opts.store.clear(this.opts.appKey))
+    this.writes = this.clearing.catch(() => {})
+    return this.writes
+  }
+
+  /** 排队时捕获代次，真正执行前再校验。同步异常和拒绝都不阻塞下一次清理。 */
+  private persist(run: (store: QueueStore, key: string) => Promise<void>): Promise<void> {
+    const epoch = this.consentEpoch
+    this.writes = this.writes
+      .then(() => {
+        if (this.current(epoch)) return run(this.opts.store, this.opts.appKey)
+      })
+      .catch(() => {})
+    return this.writes
+  }
+
+  private remove(events: TrackEvent[]): Promise<void> {
+    return this.persist((store, key) =>
+      store.remove(
+        key,
+        events.map((e) => e.event_id)
+      )
+    )
   }
 
   destroy(): void {
-    if (this.intervalTimer) clearInterval(this.intervalTimer)
-    if (this.retryTimer) clearTimeout(this.retryTimer)
+    this.invalidate()
+    if (this.intervalTimer !== null) clearInterval(this.intervalTimer)
     this.intervalTimer = null
-    this.retryTimer = null
     this.started = false
   }
 
-  private async restore(): Promise<void> {
-    let stored: TrackEvent[] = []
+  private invalidate(): void {
+    this.consentEpoch++
+    this.inflight = this.restorePromise = null
+    this.resetRetry()
+  }
+
+  private resetRetry(): void {
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    this.retryTimer = null
+    this.attempts = 0
+  }
+
+  private async restore(epoch: number): Promise<void> {
+    let stored: TrackEvent[]
     try {
+      // 快速再授权时，先等上一代 clear 提交；清理失败时不恢复旧记录。
+      if (this.clearing) await this.clearing
+      if (!this.current(epoch)) return
       stored = await this.opts.store.load(this.opts.appKey)
     } catch {
-      stored = []
+      return
     }
-    if (stored.length === 0) return
+    if (!this.current(epoch) || stored.length === 0) return
     const now = this.opts.now()
     const seen = new Set(this.events.map((e) => e.event_id))
-    let expired = 0
+    const expired: TrackEvent[] = []
     const merged: TrackEvent[] = []
     for (const e of stored) {
       if (seen.has(e.event_id)) continue
       if (now - e.ts > this.opts.maxAge) {
-        expired++
+        expired.push(e)
         continue
       }
       seen.add(e.event_id)
       merged.push(e)
     }
-    if (expired > 0) {
-      this.opts.onDrop?.(expired, 'expired')
-      ignore(
-        this.opts.store.remove(
-          this.opts.appKey,
-          stored.filter((e) => now - e.ts > this.opts.maxAge).map((e) => e.event_id)
-        )
-      )
-    }
     // 持久化的是更早的事件，排在内存事件之前
     this.events = [...merged, ...this.events]
-    if (this.events.length > this.opts.capacity) {
-      const over = this.events.length - this.opts.capacity
-      const dropped = this.events.splice(0, over)
-      this.opts.onDrop?.(over, 'capacity')
-      ignore(
-        this.opts.store.remove(
-          this.opts.appKey,
-          dropped.map((e) => e.event_id)
-        )
-      )
-    }
+    const over = this.events.length - this.opts.capacity
+    if (over > 0) this.drop(this.events.splice(0, over), 'capacity')
+    this.drop(expired, 'expired')
     this.opts.log?.(`restored ${merged.length} events from store`)
   }
 
@@ -193,17 +247,17 @@ export class EventQueue {
     const stale = this.events.filter((e) => now - e.ts > this.opts.maxAge)
     if (stale.length === 0) return
     this.events = this.events.filter((e) => now - e.ts <= this.opts.maxAge)
-    this.opts.onDrop?.(stale.length, 'expired')
-    ignore(
-      this.opts.store.remove(
-        this.opts.appKey,
-        stale.map((e) => e.event_id)
-      )
-    )
+    this.drop(stale, 'expired')
   }
 
-  private scheduleRetry(): void {
-    if (this.retryTimer) return
+  private drop(events: TrackEvent[], reason: 'capacity' | 'expired'): void {
+    if (!events.length) return
+    this.remove(events)
+    this.opts.onDrop?.(events.length, reason)
+  }
+
+  private scheduleRetry(canSend: () => boolean): false {
+    if (this.retryTimer !== null || !canSend()) return false
     this.attempts++
     const delay = Math.min(
       this.opts.retryBaseDelay * 2 ** (this.attempts - 1),
@@ -211,8 +265,10 @@ export class EventQueue {
     )
     this.opts.log?.(`send failed, retry #${this.attempts} in ${delay}ms`)
     this.retryTimer = setTimeout(() => {
+      if (!canSend()) return
       this.retryTimer = null
       void this.flush()
     }, delay)
+    return false
   }
 }

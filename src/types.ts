@@ -69,7 +69,7 @@ export interface KeyValueStore {
   removeItem(key: string): void
 }
 
-/** 队列持久化抽象：浏览器 = IndexedDB，测试/node = 内存实现 */
+/** 队列持久化抽象。写操作必须在实际完成或失败后才结束 Promise，队列据此串行清理。 */
 export interface QueueStore {
   load(appKey: string): Promise<TrackEvent[]>
   put(appKey: string, events: TrackEvent[]): Promise<void>
@@ -101,7 +101,7 @@ export interface TrackPlugin {
 export interface ReplayController {
   /** 无视采样强制上传本会话已录缓冲 */
   forceUpload(): void
-  /** 立即切收尾块并 beacon 发送（页面卸载场景） */
+  /** 立即切收尾块并同步尝试 beacon 发送（页面卸载场景） */
   flushFinal(): void
   /** 是否设置了 maskTextSelector（页面文本遮罩）；供 selfCheck 提示 */
   textMasked?: boolean
@@ -186,7 +186,7 @@ export interface TrackOptions {
   storagePrefix?: string
   /** 插件列表；缺省由 createTracker 注入默认插件集（api-monitor 不在其中） */
   plugins?: TrackPlugin[]
-  /** 是否启动时拉取远端配置，默认 true */
+  /** 默认启动时拉取远端配置；缓存停用时每分钟复查，明确开启后才启动采集 */
   fetchRemoteConfig?: boolean
   /** 上报额外请求头（如登录态 Authorization，供服务端身份裁定）；beacon 场景无法携带 */
   headers?: Record<string, string> | (() => Record<string, string>)

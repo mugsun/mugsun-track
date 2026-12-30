@@ -1,8 +1,173 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryKeyValueStore } from '../src/core/storage'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MemoryKeyValueStore, MemoryQueueStore } from '../src/core/storage'
+import { Transport } from '../src/core/transport'
+import type { TrackEvent } from '../src/types'
 import { allEvents, createTestClient, destroyAllClients, type SendRecord } from './helpers'
 
-afterEach(() => destroyAllClients())
+afterEach(() => {
+  destroyAllClients()
+  vi.useRealTimers()
+})
+
+describe('撤回同意时作废在途操作', () => {
+  it('旧确认的 remove 在途时撤回再授权，不会删除同 ID 的新副本', async () => {
+    vi.useFakeTimers()
+    const store = new MemoryQueueStore()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const remove = store.remove.bind(store)
+    vi.spyOn(store, 'remove').mockImplementationOnce(async (key, ids) => {
+      await gate
+      await remove(key, ids)
+    })
+    const t = createTestClient({ requireConsent: true }, { queueStore: store })
+    t.client.grantConsent()
+    t.client.getSessionId()
+    t.client.track('old', {}, { eventId: 'shared' })
+    const first = t.client.flush()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.remove).toHaveBeenCalledOnce()
+    t.client.optOut()
+    t.client.grantConsent()
+    t.state.fail = true
+    t.client.track('new', {}, { eventId: 'shared' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await store.load('test-app')).map((e) => e.event)).toEqual(['old'])
+    release()
+    expect(await first).toBe(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await store.load('test-app')).map((e) => e.event)).toEqual(['new'])
+    expect(t.client.queueSize).toBe(1)
+  })
+
+  it('已安排的失败重试在撤回后失效，不提前发送再授权的新事件', async () => {
+    vi.useFakeTimers()
+    const t = createTestClient()
+    await t.client.flush()
+    t.state.fail = true
+    t.client.track('old')
+    expect(await t.client.flush()).toBe(false)
+    t.client.optOut()
+    await vi.advanceTimersByTimeAsync(500)
+    t.client.grantConsent()
+    await t.client.flush()
+    t.state.fail = false
+    t.client.track('new')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(t.attempts).toHaveLength(1)
+    expect(await t.client.flush()).toBe(true)
+    expect(allEvents(t.sent).map((e) => e.event)).toEqual(['new'])
+  })
+
+  it.each([false, true])('旧 load 在撤回后返回，再授权=%s', async (grantAgain) => {
+    vi.useFakeTimers()
+    const store = new MemoryQueueStore()
+    let release!: (events: TrackEvent[]) => void
+    const load = vi.spyOn(store, 'load').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        })
+    )
+    const t = createTestClient({ requireConsent: true }, { queueStore: store })
+    const { client } = t
+    expect(load).not.toHaveBeenCalled()
+    client.grantConsent()
+    expect(load).toHaveBeenCalledOnce()
+    const pending = client.flush()
+    client.optOut()
+    if (grantAgain) {
+      client.grantConsent()
+      client.track('new')
+      await client.flush()
+      expect(allEvents(t.sent).map((e) => e.event)).toEqual(['$session_start', 'new'])
+    }
+    release([
+      {
+        event_id: 'old',
+        ts: t.clock.now(),
+        event: 'old',
+        session_id: 's',
+        distinct_id: 'a',
+        user_id: null,
+        props: {}
+      }
+    ])
+    await pending
+    await client.flushBeacon()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(client.hasConsent()).toBe(grantAgain)
+    expect(client.queueSize).toBe(0)
+    expect(t.attempts).toHaveLength(grantAgain ? 1 : 0)
+    expect(await store.load('test-app')).toEqual([])
+  })
+
+  it('再授权先等 clear 提交，不抢读旧记录', async () => {
+    const store = new MemoryQueueStore()
+    let finish!: () => void
+    let entered!: () => void
+    const clearing = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const clear = store.clear.bind(store)
+    vi.spyOn(store, 'clear').mockImplementation(
+      (key) =>
+        new Promise((resolve) => {
+          finish = () => resolve(clear(key))
+          entered()
+        })
+    )
+    const load = vi.spyOn(store, 'load')
+    const t = createTestClient({}, { queueStore: store })
+    await t.client.flush()
+    t.client.track('old')
+    t.client.optOut()
+    t.client.optIn()
+    await clearing
+    expect(load).toHaveBeenCalledOnce()
+    finish()
+    await t.client.flush()
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(t.attempts).toHaveLength(0)
+  })
+
+  it.each(['gzip', 'fetch'])('%s 等待期间撤回再授权，禁止旧请求继续发送或降级', async (phase) => {
+    vi.useFakeTimers()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fetch = vi.fn(async () => {
+      await gate
+      throw new Error('offline')
+    })
+    const xhr = vi.fn(async () => true)
+    const gzip = vi.fn(async () => {
+      await gate
+      return new ArrayBuffer(1)
+    })
+    const transport = new Transport('/collect', {
+      fetch,
+      xhr,
+      gzip: phase === 'gzip' ? gzip : undefined
+    })
+    const { client } = createTestClient({}, { transport })
+    client.track('old', { long: 'x'.repeat(1024) })
+    const pending = client.flush()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(phase === 'gzip' ? gzip : fetch).toHaveBeenCalledOnce()
+    client.optOut()
+    client.grantConsent()
+    release()
+    await pending
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetch).toHaveBeenCalledTimes(phase === 'gzip' ? 0 : 1)
+    expect(xhr).not.toHaveBeenCalled()
+    expect(client.queueSize).toBe(0)
+  })
+})
 
 describe('身份与客户端行为', () => {
   it('anonymous_id 用 crypto.randomUUID 生成并持久化，二次启动复用', () => {
@@ -115,14 +280,17 @@ describe('身份与客户端行为', () => {
   })
 
   it('event_id 跨重发稳定：失败后重发同一 event_id', async () => {
+    vi.useFakeTimers()
     const t = createTestClient({ batchSize: 1 })
     t.state.fail = true
     t.client.track('retry_me')
     await t.client.flush()
     expect(t.sent).toHaveLength(0)
     t.state.fail = false
-    await t.client.flush()
-    expect(t.attempts.length).toBeGreaterThanOrEqual(2)
+    expect(await t.client.flush()).toBe(false)
+    expect(t.attempts).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(t.attempts).toHaveLength(2)
     // 每次尝试发送的事件集合完全一致（event_id 稳定，服务端按此幂等去重）
     const idsOf = (r: SendRecord) => r.payload.events.map((e) => e.event_id).sort()
     const first = idsOf(t.attempts[0]!)

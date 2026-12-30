@@ -2,6 +2,7 @@ import {
   browserContextProvider,
   browserIsDnt,
   browserIsGpc,
+  collectReceipt,
   createBrowserKv,
   createBrowserTransportDeps,
   defaultConfigFetcher,
@@ -70,10 +71,10 @@ export function createTracker(options: TrackOptions): TrackClient {
   const transport = new Transport(
     // app_key 冗余进 query：请求体解析失败/超限被拒时服务端仍能把拒绝原因归到应用（接入健康页）
     `${endpoint}/track/collect?app_key=${encodeURIComponent(options.appKey)}`,
-    createBrowserTransportDeps(),
+    createBrowserTransportDeps(collectReceipt),
     getHeaders
   )
-  const client = new TrackClient(
+  return new TrackClient(
     { ...options, plugins: options.plugins ?? defaultPlugins() },
     {
       kv: createBrowserKv(),
@@ -83,25 +84,29 @@ export function createTracker(options: TrackOptions): TrackClient {
       contextProvider:
         typeof window === 'undefined' ? undefined : browserContextProvider(options.release),
       configFetcher: defaultConfigFetcher,
+      bindLifecycle,
       isDnt: browserIsDnt,
       isGpc: browserIsGpc,
       ping: typeof fetch === 'undefined' ? undefined : browserPing,
       selfCheck: runSelfCheck
     }
   )
+}
+
+function bindLifecycle(client: TrackClient): () => void {
+  const onHide = () => void client.flushBeacon()
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') onHide()
+  }
   if (typeof document !== 'undefined') {
-    document.addEventListener(
-      'visibilitychange',
-      () => {
-        if (document.visibilityState === 'hidden') void client.flushBeacon()
-      },
-      { passive: true }
-    )
+    document.addEventListener('visibilitychange', onVisibility, { passive: true })
   }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', () => void client.flushBeacon())
+  if (typeof window !== 'undefined') window.addEventListener('pagehide', onHide)
+  return () => {
+    if (typeof document !== 'undefined')
+      document.removeEventListener('visibilitychange', onVisibility)
+    if (typeof window !== 'undefined') window.removeEventListener('pagehide', onHide)
   }
-  return client
 }
 
 export { TrackClient } from './core/client'

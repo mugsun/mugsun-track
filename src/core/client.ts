@@ -4,7 +4,6 @@ import type {
   PluginContext,
   Props,
   QueueStore,
-  RemoteConfig,
   ReplayController,
   ResolvedTrackOptions,
   RouteInfo,
@@ -32,6 +31,8 @@ export interface ClientDeps {
   /** 浏览器公共属性（url/referrer/UTM/screen 等），core 之外注入 */
   contextProvider?: () => Props
   configFetcher?: ConfigFetcher
+  /** 浏览器入口在插件之后绑定卸载事件，停用时配对解绑 */
+  bindLifecycle?: (client: TrackClient) => () => void
   /** DNT 探测，默认false（不启用 DNT 限制）由外层注入真实实现 */
   isDnt?: () => boolean
   /** Global Privacy Control 检测（浏览器注入 browserIsGpc） */
@@ -77,13 +78,15 @@ export class TrackClient {
   private remoteConfig: RemoteConfigManager
   private superProps: Props = {}
   private sampled: boolean
-  private disabled: boolean
+  private locallyEnabled: boolean
+  private bindLifecycle?: ClientDeps['bindLifecycle']
   private optedOut: boolean
   private consented: boolean
   private started = false
   private prefix: string
   private routePathProvider: (() => string | undefined) | null = null
   private routeListeners = new Set<(info: RouteInfo) => void>()
+  private boundSession?: string | null
   private sessionListeners = new Set<(sessionId: string | null) => void>()
   private errorListeners = new Set<(props: Props) => void>()
   private exposureDelegate: ((el: Element, params: ExposureParams) => void) | null = null
@@ -103,6 +106,8 @@ export class TrackClient {
     this.contextProvider = deps.contextProvider
     this.kv = deps.kv
     this.transport = deps.transport
+    this.bindLifecycle = deps.bindLifecycle
+    this.locallyEnabled = this.options.enabled
 
     const prefix = `${this.options.storagePrefix}:${this.options.appKey}`
     this.prefix = prefix
@@ -124,15 +129,11 @@ export class TrackClient {
     this.gpc = this.options.respectGpc && (deps.isGpc?.() ?? false)
     this.ping = deps.ping
     this.selfCheckRunner = deps.selfCheck
-    this.disabled = !this.options.enabled || this.dnt || this.gpc || this.optedOut || !this.consented
 
     this.identity = new IdentityManager(deps.kv, `${prefix}:identity`, !this.disabled)
     this.session = new SessionManager(deps.kv, `${prefix}:session`, this.options.sessionTimeout)
     this.timeEvents = new TimeEventTracker(deps.clock)
-    this.sampled = isSampled(
-      `${this.options.appKey}:${this.identity.distinctId}`,
-      this.options.sampleRate
-    )
+    this.sampled = this.sample()
 
     this.queue = new EventQueue({
       appKey: this.options.appKey,
@@ -145,12 +146,13 @@ export class TrackClient {
       retryBaseDelay: this.options.retryBaseDelay,
       retryMaxDelay: this.options.retryMaxDelay,
       now: () => this.clock.now(),
+      canSend: () => !this.disabled,
       send: (events, opts) => this.sendBatch(events, opts),
       onDrop: (n, reason) => this.log(`dropped ${n} events (${reason})`),
       log: (...a) => this.log(...a)
     })
 
-    if (!this.disabled) this.activate()
+    this.activate()
   }
 
   /**
@@ -182,15 +184,9 @@ export class TrackClient {
     this.unregisterSuperProperty('geo_lon')
     this.unregisterSuperProperty('geo_lat')
     this.unregisterSuperProperty('geo_acc')
-    const sessionKey = `${this.options.storagePrefix}:${this.options.appKey}:session`
-    // 持久化的旧会话一并失效：否则未过期的旧会话会被新 SessionManager 从 KV 读回复用，
-    // 「轮换会话」落空（多标签页共享同 key，登出即整会话轮换）
-    this.kv.removeItem(sessionKey)
-    this.session = new SessionManager(this.kv, sessionKey, this.options.sessionTimeout)
-    this.sampled = isSampled(
-      `${this.options.appKey}:${this.identity.distinctId}`,
-      this.options.sampleRate
-    )
+    // SessionManager 每次 touch 都读 KV；清除共享会话即可使其他标签页一并轮换。
+    this.kv.removeItem(`${this.prefix}:session`)
+    this.sampled = this.sample()
     // 会话失效通知（此时新会话尚未创建，listeners 收到 null）
     this.notifySessionChange(null)
   }
@@ -270,12 +266,11 @@ export class TrackClient {
 
   optOut(): void {
     this.optedOut = true
-    if (this.options.requireConsent) {
-      this.consented = false
-      this.kv.removeItem(`${this.prefix}:${CONSENT_SUFFIX}`)
-    }
-    this.recomputeDisabled()
     try {
+      if (this.options.requireConsent) {
+        this.consented = false
+        this.kv.removeItem(`${this.prefix}:${CONSENT_SUFFIX}`)
+      }
       this.kv.setItem(`${this.prefix}:${OPTOUT_SUFFIX}`, '1')
     } catch {
       // 存储失败仅影响持久化
@@ -285,32 +280,26 @@ export class TrackClient {
   }
 
   optIn(): void {
+    this.allow(this.options.requireConsent)
+  }
+
+  /** PIPL 同意授权：解除 requireConsent 门控并持久化授权态，随后启动队列、插件与远端配置 */
+  grantConsent(): void {
+    this.allow(true)
+  }
+
+  private allow(persist: boolean): void {
     this.optedOut = false
     this.consented = true
     this.kv.removeItem(`${this.prefix}:${OPTOUT_SUFFIX}`)
-    if (this.options.requireConsent) {
+    if (persist) {
       try {
         this.kv.setItem(`${this.prefix}:${CONSENT_SUFFIX}`, '1')
       } catch {
         // 存储失败仅影响持久化
       }
     }
-    this.recomputeDisabled()
-    if (!this.disabled) this.activate()
-  }
-
-  /** PIPL 同意授权：解除 requireConsent 门控并持久化授权态，随后启动队列、插件与远端配置 */
-  grantConsent(): void {
-    this.optedOut = false
-    this.consented = true
-    this.kv.removeItem(`${this.prefix}:${OPTOUT_SUFFIX}`)
-    try {
-      this.kv.setItem(`${this.prefix}:${CONSENT_SUFFIX}`, '1')
-    } catch {
-      // 存储失败仅影响持久化
-    }
-    this.recomputeDisabled()
-    if (!this.disabled) this.activate()
+    this.activate()
   }
 
   hasConsent(): boolean {
@@ -330,7 +319,9 @@ export class TrackClient {
   }
 
   getSessionId(): string {
-    return this.session.touch(this.clock.now()).session.id
+    const { id } = this.session.touch(this.clock.now()).session
+    this.notifySessionChange(id)
+    return id
   }
 
   /** 只读当前会话 id（不续期不创建；无会话返回 null）。回放插件启动时首绑用，避免人为续期 */
@@ -393,6 +384,7 @@ export class TrackClient {
   }
 
   destroy(): void {
+    this.locallyEnabled = false
     this.deactivate()
     this.routeListeners.clear()
     this.exposureDelegate = null
@@ -400,14 +392,31 @@ export class TrackClient {
 
   // ---------------------------------------------------------------- internal
 
-  private recomputeDisabled(): void {
-    this.disabled =
-      !this.options.enabled || this.dnt || this.gpc || this.optedOut || !this.consented
+  private get locallyDisabled(): boolean {
+    return !this.locallyEnabled || this.dnt || this.gpc || !this.hasConsent()
   }
 
-  private activate(): void {
-    if (this.started || this.disabled) return
+  private get disabled(): boolean {
+    return this.locallyDisabled || !this.options.enabled
+  }
+
+  private activate(refresh = true): void {
+    if (this.started || this.locallyDisabled) return
     this.started = true
+    if (!this.options.enabled) {
+      if (this.options.fetchRemoteConfig) {
+        this.teardowns.push(
+          this.remoteConfig.refresh((cfg) => {
+            this.options.enabled = true
+            this.remoteConfig.applyTo(this.options, cfg)
+            this.sampled = this.sample()
+            this.started = false
+            this.activate(false)
+          })
+        )
+      }
+      return
+    }
     this.identity.enablePersist()
     void this.queue.start()
     const ctx: PluginContext = {
@@ -423,7 +432,9 @@ export class TrackClient {
         this.log(`plugin ${plugin.name} setup failed`, err)
       }
     }
-    if (this.options.fetchRemoteConfig) this.remoteConfig.refresh()
+    if (this.disabled) return
+    if (this.bindLifecycle) this.teardowns.push(this.bindLifecycle(this))
+    if (refresh && this.options.fetchRemoteConfig) this.teardowns.push(this.remoteConfig.refresh())
   }
 
   private deactivate(): void {
@@ -438,8 +449,12 @@ export class TrackClient {
     this.started = false
   }
 
+  private sample(): boolean {
+    return isSampled(`${this.options.appKey}:${this.identity.distinctId}`, this.options.sampleRate)
+  }
+
   private canTrack(): boolean {
-    return !this.disabled && !this.optedOut && this.sampled
+    return !this.disabled && this.sampled
   }
 
   /**
@@ -465,6 +480,8 @@ export class TrackClient {
   }
 
   private notifySessionChange(sessionId: string | null): void {
+    if (this.boundSession === sessionId) return
+    this.boundSession = sessionId
     for (const fn of [...this.sessionListeners]) fn(sessionId)
   }
 
@@ -489,9 +506,9 @@ export class TrackClient {
     }
     if (isNew) {
       this.queue.add(this.makeEvent('$session_start', undefined, session.id, now))
-      // 首次建会与轮换都走这里（expired 蕴含 isNew）；回放插件据此重置缓冲与 seq
-      this.notifySessionChange(session.id)
     }
+    // 其他标签页可能已经创建或轮换共享会话，此时 isNew 为 false。
+    this.notifySessionChange(session.id)
 
     return this.makeEvent(event, props, session.id, now, eventId)
   }
@@ -529,7 +546,8 @@ export class TrackClient {
     return base
   }
 
-  private sendBatch(events: TrackEvent[], opts: { preferBeacon: boolean }) {
+  private sendBatch(events: TrackEvent[], opts: { preferBeacon: boolean; canSend: () => boolean }) {
+    if (!opts.canSend()) return Promise.resolve(false)
     const payload: TrackPayload = {
       app_key: this.options.appKey,
       schema_version: SCHEMA_VERSION,

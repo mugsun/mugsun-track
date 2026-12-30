@@ -13,7 +13,7 @@ export default defineConfig({
   splitting: false,
   sourcemap: false,
   clean: true,
-  target: 'es2018',
+  target: 'es2020',
   // rrweb 保持外部依赖：replay 入口内 dynamic import 原样保留，宿主按需加载
   external: ['vue', 'rrweb']
 })

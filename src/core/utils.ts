@@ -1,5 +1,13 @@
 /** 通用工具：core 纯逻辑，不触碰 DOM */
 
+// 只合并已声明的选项。显式 false、0 与空字符串均保留，nullish 沿用默认值。
+export function withDefaults<T extends object>(defaults: T, options: Partial<T>): T {
+  for (const key of Object.keys(defaults) as (keyof T)[]) {
+    defaults[key] = options[key] ?? defaults[key]
+  }
+  return defaults
+}
+
 export function uuid(): string {
   const c = (globalThis as { crypto?: Crypto }).crypto
   if (c?.randomUUID) return c.randomUUID()
@@ -61,7 +69,8 @@ export function truncateBytes(str: string, maxBytes: number): string {
  * 堆栈帧 URL 去掉 query / hash（常带 token、签名），保留末尾的 :行:列。
  * 例：`https://cdn.x/app.js?token=abc:10:5` → `https://cdn.x/app.js:10:5`
  */
-const STACK_URL_QUERY_RE = /(\b[a-z][\w+.-]*:\/\/[^\s?#()]*)[?#][^\s()]*?(:\d+(?::\d+)?)?(?=[\s()]|$)/gi
+const STACK_URL_QUERY_RE =
+  /(\b[a-z][\w+.-]*:\/\/[^\s?#()]*)[?#][^\s()]*?(:\d+(?::\d+)?)?(?=[\s()]|$)/gi
 export function stripStackUrlQuery(stack: string): string {
   return stack.replace(STACK_URL_QUERY_RE, (_m, base: string, pos?: string) => base + (pos ?? ''))
 }
@@ -285,13 +294,17 @@ function redactCleanUrl(url: string): string {
   let query = qAt >= 0 ? beforeHash.slice(qAt + 1) : null
   let hash = hashPart
   let changed = false
-  const ui = SPECIAL_SCHEME_RE.test(base) ? SPECIAL_USERINFO_RE.exec(base) : OTHER_USERINFO_RE.exec(base)
+  const ui = SPECIAL_SCHEME_RE.test(base)
+    ? SPECIAL_USERINFO_RE.exec(base)
+    : OTHER_USERINFO_RE.exec(base)
   if (ui && ui[2]) {
     base = `${ui[1]}***@${base.slice(ui[0].length)}`
     changed = true
   }
   if (base.includes(';')) {
-    const pb = base.replace(PATH_PARAM_RE, (m, k: string) => (isSensitiveUrlKey(k) ? `;${k}=***` : m))
+    const pb = base.replace(PATH_PARAM_RE, (m, k: string) =>
+      isSensitiveUrlKey(k) ? `;${k}=***` : m
+    )
     if (pb !== base) {
       base = pb
       changed = true

@@ -1,8 +1,8 @@
 import type { KeyValueStore, Props, QueueStore, RemoteConfig, TrackEvent } from './types'
 import type { ConfigFetcher } from './core/config'
-import type { TransportDeps } from './core/transport'
+import type { SendResult, TransportDeps } from './core/transport'
 import { MemoryKeyValueStore } from './core/storage'
-import { redactSensitiveUrl } from './core/utils'
+import { redactSensitiveUrl, safeParse } from './core/utils'
 
 /**
  * 浏览器环境适配器：core 纯逻辑所需能力的真实实现集中在这里，
@@ -33,7 +33,7 @@ export function createBrowserKv(): KeyValueStore {
 }
 
 const DB_NAME = 'mst-track'
-const STORE_NAME = 'queue'
+const STORE_NAME = 'queue_v2'
 
 interface QueueRecord {
   event_id: string
@@ -41,25 +41,61 @@ interface QueueRecord {
   event: TrackEvent
 }
 
-/** IndexedDB 队列持久化：按 event_id 存取，by_app 索引按应用恢复 */
+/** v2 以 [app_key, event_id] 为主键，升级事务内逐条搬迁 v1 数据。 */
 export class IdbQueueStore implements QueueStore {
   private dbPromise: Promise<IDBDatabase> | null = null
+  private blocked?: Error
+  private pendingClears = new Set<string>()
 
-  private open(): Promise<IDBDatabase> {
+  private async open(): Promise<IDBDatabase> {
+    if (this.blocked) throw this.blocked
     if (!this.dbPromise) {
+      const req = indexedDB.open(DB_NAME, 2)
       this.dbPromise = new Promise((resolve, reject) => {
-        const req = indexedDB.open(DB_NAME, 1)
+        // 原生 open 不可取消，旧页释放后会自动继续。阻塞期间让内存队列继续工作，
+        // 不为每个事件再排一个 open，也不让无回执的 load 卡住整个 flush。
+        req.onblocked = () => {
+          this.blocked = new Error('mst-track: IndexedDB 升级受阻，请关闭旧版页面后重试')
+          console.warn(this.blocked.message)
+          this.dbPromise = null
+          reject(this.blocked)
+        }
         req.onupgradeneeded = () => {
           const db = req.result
-          if (!db.objectStoreNames.contains(STORE_NAME)) {
-            db.createObjectStore(STORE_NAME, { keyPath: 'event_id' }).createIndex(
-              'by_app',
-              'app_key'
-            )
+          const store = db.createObjectStore(STORE_NAME, { keyPath: ['app_key', 'event_id'] })
+          store.createIndex('by_app', 'app_key')
+          if (db.objectStoreNames.contains('queue')) {
+            const records = req.transaction!.objectStore('queue').openCursor()
+            records.onsuccess = () => {
+              const cursor = records.result
+              if (!cursor) return db.deleteObjectStore('queue')
+              store.put(cursor.value)
+              cursor.continue()
+            }
           }
         }
-        req.onsuccess = () => resolve(req.result)
-        req.onerror = () => reject(req.error ?? new Error('indexedDB open failed'))
+        req.onsuccess = () => {
+          this.blocked = undefined
+          const db = req.result
+          const connection = (this.dbPromise = Promise.resolve(db))
+          const invalidate = () => {
+            if (this.dbPromise === connection) this.dbPromise = null
+          }
+          db.onclose = invalidate
+          db.onversionchange = () => {
+            invalidate()
+            db.close()
+          }
+          // 阻塞时的撤回仍需落盘。先排入读写事务，再允许后续读写。
+          for (const key of this.pendingClears) void this.clear(key).catch(() => {})
+          this.pendingClears.clear()
+          resolve(db)
+        }
+        req.onerror = () => {
+          this.blocked = undefined
+          this.dbPromise = null
+          reject(req.error ?? new Error('indexedDB open failed'))
+        }
       })
     }
     return this.dbPromise
@@ -98,21 +134,76 @@ export class IdbQueueStore implements QueueStore {
 
   async remove(appKey: string, eventIds: string[]): Promise<void> {
     await this.tx('readwrite', (store) => {
-      for (const id of eventIds) store.delete(id)
+      for (const id of eventIds) store.delete([appKey, id])
     })
   }
 
   async clear(appKey: string): Promise<void> {
-    const keys = await this.tx<IDBValidKey[]>('readonly', (store) =>
-      store.index('by_app').getAllKeys(appKey)
-    )
-    await this.tx('readwrite', (store) => {
-      for (const key of keys ?? []) store.delete(key)
-    })
+    try {
+      await this.tx('readwrite', (store) => {
+        const keys = store.index('by_app').getAllKeys(appKey)
+        keys.onsuccess = () => {
+          for (const key of keys.result) store.delete(key)
+        }
+      })
+    } catch (err) {
+      if (this.blocked && err === this.blocked) this.pendingClears.add(appKey)
+      throw err
+    }
   }
 }
 
-export function createBrowserTransportDeps(): TransportDeps {
+/**
+ * collect 回执解析（对齐 OTLP PartialSuccess）：
+ * - HTTP 204 整批确认；
+ * - HTTP 413 提取服务端 batchMax，交队列拆批重试；
+ * - HTTP 2xx 校验信封 code===200（若有）；无显式 accepted_ids 时整批终态确认（幂等去重/停用跳过不再重试），
+ *   仅当显式携带合法 accepted_ids/acceptedIds 时按 ID 精确删除；畸形响应体按失败重试。
+ */
+function parseCollectOk(body: string, status: number): SendResult {
+  const json = safeParse<Record<string, unknown>>(body)
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return { ok: false, status }
+  if ('code' in json && Number(json.code) !== 200) return { ok: false, status }
+  const data =
+    json.data && typeof json.data === 'object' ? (json.data as Record<string, unknown>) : json
+  if ('acceptedIds' in data || 'accepted_ids' in data) {
+    if ('acceptedIds' in data && 'accepted_ids' in data) return { ok: false, status }
+    const ids = 'acceptedIds' in data ? data.acceptedIds : data.accepted_ids
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id.length)) {
+      return { ok: false, status }
+    }
+    return { ok: true, status, acceptedIds: ids }
+  }
+  return { ok: true, status }
+}
+
+function parseBatchMax(body: string): number | undefined {
+  const json = safeParse<Record<string, unknown>>(body)
+  if (!json || typeof json !== 'object') return undefined
+  const data =
+    json.data && typeof json.data === 'object' ? (json.data as Record<string, unknown>) : json
+  const limit = data.batchMax
+  return typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : undefined
+}
+
+export async function collectReceipt(res: Response | XMLHttpRequest): Promise<SendResult> {
+  const status = res.status
+  if (status === 204) return { ok: true, status }
+  try {
+    const body = 'responseText' in res ? res.responseText : await res.text()
+    if (status === 413) {
+      const batchMax = parseBatchMax(body)
+      return batchMax ? { ok: false, status, batchMax } : { ok: false, status }
+    }
+    if (status < 200 || status >= 300) return { ok: false, status }
+    return parseCollectOk(body, status)
+  } catch {
+    // 已收到 HTTP 响应，读体失败也不能再走 XHR 重发。
+    return { ok: false, status }
+  }
+}
+
+export function createBrowserTransportDeps(receipt?: typeof collectReceipt): TransportDeps {
   const deps: TransportDeps = {}
   if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
     deps.beacon = (url, body) =>
@@ -127,17 +218,24 @@ export function createBrowserTransportDeps(): TransportDeps {
         keepalive: init.keepalive,
         credentials: 'omit'
       })
-      return { ok: res.ok, status: res.status }
+      return receipt && (res.ok || res.status === 413)
+        ? receipt(res)
+        : { ok: res.ok, status: res.status }
     }
   }
   if (typeof XMLHttpRequest !== 'undefined') {
     deps.xhr = (url, body, headers) =>
-      new Promise<boolean>((resolve) => {
+      new Promise<boolean | SendResult>((resolve) => {
         try {
           const xhr = new XMLHttpRequest()
           xhr.open('POST', url, true)
           for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
-          xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300)
+          xhr.onload = () => {
+            const ok = xhr.status >= 200 && xhr.status < 300
+            resolve(
+              (ok || xhr.status === 413) && receipt ? receipt(xhr) : { ok, status: xhr.status }
+            )
+          }
           xhr.onerror = () => resolve(false)
           xhr.ontimeout = () => resolve(false)
           xhr.send(body)
@@ -159,11 +257,12 @@ export function createBrowserTransportDeps(): TransportDeps {
 export const defaultConfigFetcher: ConfigFetcher = async (url) => {
   if (typeof fetch !== 'function') return null
   try {
-    const res = await fetch(url, { method: 'GET', credentials: 'omit' })
+    const res = await fetch(url, { method: 'GET', credentials: 'omit', cache: 'no-store' })
     if (!res.ok) return null
     const json: unknown = await res.json()
     if (!json || typeof json !== 'object') return null
     const obj = json as Record<string, unknown>
+    if ('code' in obj && Number(obj.code) !== 200) return null
     const cfg = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as RemoteConfig
     return cfg
   } catch {
