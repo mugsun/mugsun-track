@@ -1,4 +1,7 @@
 import {
+  browserConsent,
+  browserSessionLock,
+  unloadBudget,
   browserContextProvider,
   browserIsDnt,
   browserIsGpc,
@@ -64,6 +67,9 @@ export function defaultPlugins(): TrackPlugin[] {
  */
 export function createTracker(options: TrackOptions): TrackClient {
   const endpoint = normalizeEndpoint(options.endpoint)
+  const kv = createBrowserKv()
+  const prefix = (options.storagePrefix ?? 'mst') + ':' + options.appKey
+  const consent = typeof window === 'undefined' ? undefined : browserConsent(prefix, kv)
   const getHeaders = (): Record<string, string> => {
     const h = options.headers
     return typeof h === 'function' ? h() : (h ?? {})
@@ -77,8 +83,10 @@ export function createTracker(options: TrackOptions): TrackClient {
   return new TrackClient(
     { ...options, plugins: options.plugins ?? defaultPlugins() },
     {
-      kv: createBrowserKv(),
-      queueStore: typeof indexedDB === 'undefined' ? new MemoryQueueStore() : new IdbQueueStore(),
+      kv, consent, unloadBudget,
+      withSessionLock: consent && browserSessionLock(prefix),
+      queueStore: typeof indexedDB === 'undefined' ? new MemoryQueueStore() :
+        new IdbQueueStore(options.queueCapacity, consent?.generation, options.queueMaxAge, options.storagePrefix, kv),
       transport,
       clock: new SystemClock(),
       contextProvider:
@@ -94,21 +102,36 @@ export function createTracker(options: TrackOptions): TrackClient {
 }
 
 function bindLifecycle(client: TrackClient): () => void {
-  const onHide = () => void client.flushBeacon()
+  let active = true
+  const onHide = () => {
+    if (active) void client.flushBeacon()
+  }
+  const onVisible = () => {
+    if (active) void client.recover()
+  }
   const onVisibility = () => {
     if (document.visibilityState === 'hidden') onHide()
+    else onVisible()
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibility, { passive: true })
   }
-  if (typeof window !== 'undefined') window.addEventListener('pagehide', onHide)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', onHide)
+    window.addEventListener('pageshow', onVisible)
+  }
   return () => {
+    active = false
     if (typeof document !== 'undefined')
       document.removeEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.removeEventListener('pagehide', onHide)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', onHide)
+      window.removeEventListener('pageshow', onVisible)
+    }
   }
 }
 
+export { reserveUnloadBytes, unloadBudget } from './adapters'
 export { TrackClient } from './core/client'
 export type { ApiErrorParams, ClientDeps, ExposureParams } from './core/client'
 export { runSelfCheck } from './core/selfCheck'
@@ -160,6 +183,8 @@ export type {
   RemoteConfig,
   ReplayController,
   RouteInfo,
+  TrackContext,
+  UnloadBudget,
   TrackEvent,
   IgnoreErrors,
   TrackOptions,

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { unloadBudget } from '../src/adapters'
 import { isSampled } from '../src/core/sampler'
 import { byteLength } from '../src/core/utils'
 import { errorPlugin } from '../src/plugins/error'
@@ -17,6 +18,8 @@ import {
 } from '../src/plugins/replay/recorder'
 import type { TrackOptions, TrackPlugin } from '../src/types'
 import { allEvents, createTestClient, destroyAllClients } from './helpers'
+
+beforeEach(() => { unloadBudget.remaining = 65536 })
 
 afterEach(() => {
   destroyAllClients()
@@ -172,6 +175,100 @@ describe('replay 分块与重试', () => {
     rec.destroy()
   })
 
+  it('普通块编码中卸载，立即接管并且后续块不重用已分配序号', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const { rec, calls } = makeRecorder({
+      eventsPerChunk: 1,
+      gzip: async (body) => {
+        await gate
+        return fakeGzip(body)
+      }
+    })
+    rec.bindSession('sess-1', true)
+    rec.push(fakeEvent(1, 1))
+    await settle()
+    rec.push(fakeEvent(2, 2))
+    rec.flushFinal()
+    rec.flushFinal()
+    expect(calls.map(({ payload }) => payload.seq)).toEqual([0, 1])
+    expect(calls.every((c) => c.preferBeacon)).toBe(true)
+    release()
+    rec.push(fakeEvent(3, 3))
+    await settle()
+    expect(calls.map(({ payload }) => decodeChunk(payload)[0].data.id)).toEqual([1, 2, 3])
+    expect(new Set(calls.map(({ payload }) => payload.segment_id)).size).toBe(1)
+    expect(calls[2].payload.seq).toBe(2)
+    rec.destroy()
+  })
+
+  it('同一宿主随机源重复时，多个录制器与会话重新绑定仍分配独立段', () => {
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(1) })
+    const ids = new Set<string>()
+    for (let i = 0; i < 4; i++) {
+      const { rec, calls } = makeRecorder()
+      for (let j = 0; j < 12; j++) {
+        rec.bindSession('sess-1', true)
+        rec.push(fakeEvent(j, j))
+        rec.flushFinal()
+        rec.bindSession(null, false)
+        expect(calls[j].payload.seq).toBe(0)
+        ids.add(calls[j].payload.segment_id)
+      }
+      rec.destroy()
+    }
+    expect(ids.size).toBe(48)
+  })
+
+  it('普通块退避期间卸载，沿用原段、序号和已编码内容，仅补发一次', async () => {
+    const { rec, state, calls } = makeRecorder({ eventsPerChunk: 1 })
+    state.failTimes = 1
+    rec.bindSession('sess-1', true)
+    rec.push(fakeEvent(1, 1))
+    await settle()
+    rec.flushFinal()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual({ payload: calls[0].payload, preferBeacon: true })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(calls).toHaveLength(2)
+    rec.destroy()
+  })
+
+  it('stop 后重开同一会话使用新段，迟到的失败不影响新泵，destroy 后不重启', async () => {
+    let release!: (ok: boolean) => void
+    const send = vi
+      .fn<NonNullable<ReplayPluginOptions['send']>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            release = r
+          })
+      )
+      .mockResolvedValue(true)
+    const { rec } = makeRecorder({ send, eventsPerChunk: 1 })
+    rec.bindSession('sess-1', true)
+    rec.push(fakeEvent(1, 1))
+    await settle()
+    rec.stop()
+    rec.push(fakeEvent(2, 2))
+    rec.start()
+    rec.start()
+    rec.push(fakeEvent(3, 3))
+    await settle()
+    expect(send).toHaveBeenCalledTimes(2)
+    release(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    const payloads = send.mock.calls.map(([p]) => p)
+    expect(payloads.map((p) => p.seq)).toEqual([0, 0])
+    expect(payloads.map((p) => decodeChunk(p)[0].data.id)).toEqual([1, 3])
+    expect(payloads[0].segment_id).not.toBe(payloads[1].segment_id)
+    rec.destroy()
+    rec.start()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('失败块指数退避重试 3 次后丢弃，后续块不受影响', async () => {
     const { rec, calls, state } = makeRecorder()
     state.fail = true
@@ -225,6 +322,15 @@ describe('replay 分块与重试', () => {
     for (let i = 0; i < 50; i++) rec.push(fakeEvent(i, i))
     await settle()
     const p = calls[0].payload
+    expect(Object.keys(JSON.parse(JSON.stringify(p))).sort()).toEqual([
+      'app_key',
+      'event_count',
+      'gzip',
+      'payload',
+      'segment_id',
+      'seq',
+      'session_id'
+    ])
     expect(p).toMatchObject({
       app_key: 'app',
       session_id: 's1',
@@ -337,6 +443,41 @@ describe('replay 收尾块拆分（pagehide / 转后台）', () => {
     expect(wire).toBeLessThanOrEqual(FINAL_WIRE_BUDGET)
     expect(calls.length).toBe(1)
     expect(decodeChunk(calls[0].payload).map((e) => e.data.id)).toEqual([0])
+  })
+
+  it.each([false, true])('未编码块拆分只顺延未发队尾，已有重试=%s', async retry => {
+    const cap = captureSend()
+    let first = retry
+    const rec = new ReplayRecorder({
+      appKey: 'v1', uploadEnabled: true, send: cap.send, eventsPerChunk: 2,
+      gzip: async value => {
+        if (!first) return new Promise<never>(() => {})
+        first = false
+        return fakeGzip(value)
+      }
+    })
+    rec.bindSession('s1', true)
+    if (retry) {
+      cap.state.failTimes = 1
+      rec.push(fakeEvent(0, 0))
+      rec.flushHidden()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(cap.calls).toHaveLength(1)
+    }
+    rec.push(bigEvent(1, 1, FINAL_CHUNK_MAX_BYTES - 100))
+    rec.push(fakeEvent(2, 2))
+    rec.push(fakeEvent(3, 3))
+    rec.flushHidden()
+    rec.flushFinal()
+    const calls = cap.calls.slice(Number(retry))
+    if (retry) expect(calls[0].payload).toBe(cap.calls[0].payload)
+    expect(calls.map(c => c.payload.seq)).toEqual(retry ? [0, 1, 2, 3] : [0, 1, 2])
+    expect(calls.flatMap(c => decodeChunk(c.payload).map(e => e.data.id))).toEqual(retry ? [0, 1, 2, 3] : [1, 2, 3])
+    unloadBudget.remaining = 65536
+    rec.push(fakeEvent(4, 4))
+    rec.flushFinal()
+    expect(cap.calls.at(-1)!.payload.seq).toBe(calls.length)
+    rec.destroy()
   })
 
   it('转后台后 gzip 未完成就卸载：同步明文接管、沿用原 seq，gzip 完成后不再发（不双发）', async () => {
@@ -829,6 +970,84 @@ describe('replay 插件', () => {
     t.client.destroy()
     expect(t.client.replay).toBeNull()
   })
+
+  it('未建会话时连续 reset 也丢弃旧缓冲，授权重开换段，旧 emit 不复活', async () => {
+    const { t, cap, stub } = setup()
+    stub.emit(fakeEvent(1, 1))
+    t.client.reset()
+    stub.emit(fakeEvent(2, 2))
+    t.client.reset()
+    t.client.getSessionId()
+    stub.emit(fakeEvent(3, 3))
+    t.client.replay!.flushFinal()
+    t.client.optOut()
+    t.client.grantConsent()
+    stub.emit(fakeEvent(4, 4))
+    stub.calls[1].emit(fakeEvent(5, 5))
+    t.client.replay!.flushFinal()
+    await settle()
+    const chunks = cap.calls.map(({ payload }) => payload)
+    expect(chunks.flatMap((p) => decodeChunk(p).map((e) => e.data.id))).toEqual([3, 5])
+    expect(chunks[0].session_id).toBe(chunks[1].session_id)
+    expect(chunks[0].segment_id).not.toBe(chunks[1].segment_id)
+    expect(chunks.map((p) => p.seq)).toEqual([0, 0])
+  })
+
+  it('刷新时旧会话已过期，初始快照归入首次打点创建的新段', async () => {
+    const { kv, clock, client: old } = createTestClient()
+    const expired = old.getSessionId()
+    old.destroy()
+    clock.advance(11)
+    const cap = captureSend()
+    const stub = stubRecord()
+    const { client, sent } = createTestClient(
+      {
+        sessionTimeout: 10,
+        replayEnabled: true,
+        replaySampleRate: 100,
+        plugins: [replayPlugin({ record: stub.record, send: cap.send, gzip: null })]
+      },
+      { kv, clock }
+    )
+    expect(client.peekSessionId()).toBeNull()
+    stub.emit(fakeEvent(1, 1))
+    const current = client.getSessionId()
+    expect(current).not.toBe(expired)
+    client.replay!.flushFinal()
+    await client.flush()
+    expect(cap.calls).toHaveLength(1)
+    expect(cap.calls[0].payload).toMatchObject({ session_id: current, seq: 0 })
+    expect(allEvents(sent).map((e) => [e.event, e.session_id])).toEqual([
+      ['$session_end', expired],
+      ['$session_start', current]
+    ])
+  })
+
+  it('rrweb 停止抛错仍能移除监听器、定时器与迟到的编码任务', async () => {
+    let emit!: ReplayRecordOptions['emit']
+    const { t, cap } = setup(
+      {},
+      {
+        eventsPerChunk: 1,
+        record: (options) => {
+          emit = options.emit
+          return () => {
+            throw new Error('v1')
+          }
+        }
+      }
+    )
+    t.client.getSessionId()
+    emit(fakeEvent(1, 1))
+    t.client.optOut()
+    expect(t.client.replay).toBeNull()
+    t.client.grantConsent()
+    window.dispatchEvent(new Event('pagehide'))
+    await settle()
+    t.client.destroy()
+    expect(cap.calls).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
 })
 
 // ---------------------------------------------------------------- 配置下发
@@ -858,5 +1077,266 @@ describe('replay 配置下发（下次启动生效）', () => {
     t.kv.setItem(CONFIG_KEY, JSON.stringify({ replayEnabled: true, replaySampleRate: 250 }))
     const t2 = createTestClient({}, { kv: t.kv })
     expect(t2.client.options.replaySampleRate).toBe(100)
+  })
+})
+
+describe('回放管道背压与共享卸载预算', () => {
+  it.each(['gzip', 'send'])('%s 停滞也只保留 128 块，保留在途块和最近的块', async (stage) => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const seq: number[] = []
+    const gzip = vi.fn(async (body: string) => {
+      if (stage === 'gzip') await gate
+      return fakeGzip(body)
+    })
+    const rec = new ReplayRecorder({
+      appKey: 'app-1', uploadEnabled: true, eventsPerChunk: 1, gzip,
+      send: async (payload) => {
+        seq.push(payload.seq)
+        if (stage === 'send') await gate
+        return true
+      }
+    })
+    rec.bindSession('s1', true)
+    rec.push(fakeEvent(0, 0))
+    await settle()
+    for (let i = 1; i <= 1000; i++) rec.push(fakeEvent(i, i))
+    await settle(600)
+    if (stage === 'gzip') expect(gzip).toHaveBeenCalledOnce()
+    expect(seq).toHaveLength(stage === 'send' ? 1 : 0)
+    release()
+    await settle(900)
+    // 发送被占用时，第二块已进入独立编码器，同样不可驱逐。
+    const active = stage === 'gzip' ? [0] : [0, 1]
+    const waiting = 128 - active.length
+    expect(seq).toEqual([...active, ...Array.from({ length: waiting }, (_, i) => 1001 - waiting + i)])
+    rec.destroy()
+  })
+
+  it('未选中会话的原始缓冲也按块数滚动淘汰', async () => {
+    const cap = captureSend()
+    const rec = new ReplayRecorder({
+      appKey: 'app-1', uploadEnabled: true, send: cap.send, eventsPerChunk: 1
+    })
+    rec.bindSession('s1', false)
+    for (let i = 0; i < 500; i++) rec.push(fakeEvent(i, i))
+    rec.forceUpload()
+    await settle(600)
+    expect(cap.calls).toHaveLength(128)
+    expect(decodeChunk(cap.calls[0].payload)[0].data.id).toBe(372)
+    rec.destroy()
+  })
+
+  it('跨段在途、待发 base64 和原始事件共享 10 MiB，压缩膨胀后仍丢最旧的待发块', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const sent: Array<[string, number, number]> = []
+    const rec = new ReplayRecorder({
+      appKey: 'app-1', uploadEnabled: true, eventsPerChunk: 1,
+      send: async (p) => {
+        sent.push([p.session_id, p.seq, p.payload.length])
+        await gate
+        return true
+      }
+    })
+    rec.bindSession('s1', true)
+    rec.push(bigEvent(0, 0, CHUNK_MAX_BYTES - 256))
+    await settle()
+    rec.bindSession('v1', true)
+    for (let i = 0; i < 12; i++) {
+      rec.push(bigEvent(i, i, CHUNK_MAX_BYTES - 256))
+      await settle()
+    }
+    expect(sent).toHaveLength(1)
+    release()
+    await settle(50)
+    expect(sent.map(([sid, seq]) => [sid, seq])).toEqual([
+      ['s1', 0], ['v1', 6], ['v1', 7], ['v1', 8], ['v1', 9], ['v1', 10], ['v1', 11]
+    ])
+    expect(sent.reduce((sum, row) => sum + row[2], 0)).toBeLessThanOrEqual(10 * 1024 * 1024)
+    rec.destroy()
+  })
+
+  it.each(['plain', 'gzip'])('%s 单快照 Base64 超过 1,442,802 时只丢超限块，不重试', async (mode) => {
+    const cap = captureSend()
+    const log = vi.fn()
+    const maxRaw = Math.floor(1_442_802 / 4) * 3
+    const rec = new ReplayRecorder({
+      appKey: 'app-1', uploadEnabled: true, eventsPerChunk: 1, send: cap.send, log,
+      gzip: mode === 'gzip' ? async (body) => new TextEncoder().encode(body).buffer : undefined
+    })
+    rec.bindSession('s1', true)
+    const snapshot = { type: 2, timestamp: 1, data: 'v1' }
+    const pad = maxRaw - byteLength(JSON.stringify([snapshot]))
+    rec.push({ ...snapshot, data: snapshot.data + 'v'.repeat(pad) })
+    rec.push({ ...snapshot, data: snapshot.data + 'v'.repeat(pad + 1) })
+    rec.push(fakeEvent(2, 2))
+    await settle()
+    expect(cap.calls.map((c) => c.payload.seq)).toEqual([0, 2])
+    expect(cap.calls[0].payload.payload).toHaveLength(1_442_800)
+    expect(log).toHaveBeenCalledOnce()
+    rec.destroy()
+  })
+
+  it.each(['flushFinal', 'flushHidden'] as const)('%s 序列化后精确扣除 UTF-8，差一个字节也不能发送', async (method) => {
+    const cap = captureSend()
+    const rec = new ReplayRecorder({
+      appKey: 'v界', uploadEnabled: true, send: cap.send
+    })
+    const send = async () => {
+      rec.push(fakeEvent(1, 1))
+      rec[method]()
+      await settle()
+    }
+    rec.bindSession('s1', true)
+    await send()
+    const wire = byteLength(JSON.stringify(cap.calls[0].payload))
+    expect(unloadBudget.remaining).toBe(65536 - wire)
+    unloadBudget.remaining = wire - 1
+    await send()
+    expect(cap.calls).toHaveLength(1)
+    expect(unloadBudget.remaining).toBe(wire - 1)
+    unloadBudget.remaining = wire
+    await send()
+    expect(cap.calls).toHaveLength(2)
+    expect(unloadBudget.remaining).toBe(0)
+    rec.destroy()
+  })
+
+  it('普通事件和多个回放实例共用页面预算，不在 pagehide 重置', async () => {
+    const t = createTestClient({}, { unloadBudget })
+    t.client.track('v1')
+    await t.client.flushBeacon()
+    const eventBytes = t.sent.reduce((n, row) => n + byteLength(JSON.stringify(row.payload)), 0)
+    expect(eventBytes).toBeGreaterThan(0)
+    expect(unloadBudget.remaining).toBe(65536 - eventBytes)
+    const cap = captureSend()
+    for (let i = 0; i < 2; i++) {
+      const rec = new ReplayRecorder({ appKey: 'app-1', uploadEnabled: true, send: cap.send })
+      rec.bindSession('s1', true)
+      rec.push(bigEvent(1, 1, 30 * 1024))
+      rec.flushFinal()
+      rec.destroy()
+    }
+    expect(cap.calls).toHaveLength(1)
+    expect(unloadBudget.remaining).toBe(65536 - eventBytes - byteLength(JSON.stringify(cap.calls[0].payload)))
+    t.client.track('v1')
+    const left = unloadBudget.remaining
+    await t.client.flushBeacon()
+    expect(unloadBudget.remaining).toBeLessThan(left)
+  })
+
+  it('后台块重试也要重新预留额度，耗尽后停止', async () => {
+    vi.useFakeTimers()
+    try {
+      const cap = captureSend()
+      cap.state.fail = true
+      const rec = new ReplayRecorder({ appKey: 'app-1', uploadEnabled: true, send: cap.send })
+      rec.bindSession('s1', true)
+      rec.push(fakeEvent(1, 1))
+      rec.flushHidden()
+      await settle()
+      expect(cap.calls).toHaveLength(1)
+      unloadBudget.remaining = 0
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(cap.calls).toHaveLength(1)
+      rec.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('独立入口先启动也初始化预算和页面作用域', () => {
+    const key = Symbol.for('@mugsun/track-web/page')
+    const root = globalThis as typeof globalThis & {
+      [key]?: { scopes: Map<string, unknown>; budget: { remaining: number } }
+    }
+    const previous = root[key]
+    const cap = captureSend()
+    const rec = new ReplayRecorder({ appKey: 'app-1', uploadEnabled: true, send: cap.send })
+    try {
+      delete root[key]
+      rec.bindSession('s1', true)
+      rec.push(fakeEvent(1, 1))
+      rec.flushFinal()
+      const state = Reflect.get(root, key)!
+      expect(state.scopes).toBeInstanceOf(Map)
+      expect(state.budget.remaining).toBe(65536 - byteLength(JSON.stringify(cap.calls[0].payload)))
+    } finally {
+      root[key] = previous
+      rec.destroy()
+    }
+  })
+})
+
+describe('回放默认传输及卸载接管', () => {
+  it('独立传输先尝试 beacon，失败后用 keepalive，撤回同步取消，禁止再降级', async () => {
+    const stub = stubRecord()
+    const beacon = vi.fn(() => false)
+    const fetch = vi.fn<typeof window.fetch>(() => new Promise(() => {}))
+    const xhr = vi.spyOn(XMLHttpRequest.prototype, 'send')
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('navigator', { sendBeacon: beacon })
+    try {
+      const t = createTestClient({
+        appKey: 'app-1', endpoint: 'https://api.example.test',
+        replayEnabled: true, replaySampleRate: 100,
+        plugins: [replayPlugin({ record: stub.record, gzip: null })]
+      })
+      t.client.getSessionId()
+      stub.emit(fakeEvent(1, 1))
+      t.client.replay!.flushFinal()
+      expect(beacon).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledOnce()
+      const [url, req] = fetch.mock.calls[0]
+      expect(url).toBe('https://api.example.test/track/replay')
+      expect(req).toMatchObject({ keepalive: true, method: 'POST', credentials: 'omit' })
+      expect(unloadBudget.remaining).toBe(65536 - byteLength(req!.body as string))
+      t.client.optOut()
+      expect(req!.signal!.aborted).toBe(true)
+      await settle()
+      expect(xhr).not.toHaveBeenCalled()
+    } finally {
+      xhr.mockRestore()
+    }
+  })
+
+  it('网络拒绝后降级 XHR，保留超时、请求头和同步取消', async () => {
+    const stub = stubRecord()
+    const abort = vi.fn()
+    const send = vi.fn()
+    const setRequestHeader = vi.fn()
+    const xhr = { open: vi.fn(), abort, send, setRequestHeader, timeout: 0 }
+    vi.stubGlobal('fetch', async () => { throw new Error('v1') })
+    vi.stubGlobal('XMLHttpRequest', class { constructor() { return xhr } })
+    const t = createTestClient({
+      appKey: 'app-1', endpoint: 'https://api.example.test', headers: { 'X-V1': 'v1' },
+      replayEnabled: true, replaySampleRate: 100, requestTimeout: 250,
+      plugins: [replayPlugin({ record: stub.record, gzip: null, eventsPerChunk: 1 })]
+    })
+    t.client.getSessionId()
+    stub.emit(fakeEvent(1, 1))
+    await settle()
+    expect(send).toHaveBeenCalledOnce()
+    expect(setRequestHeader).toHaveBeenCalledWith('X-V1', 'v1')
+    expect(xhr.timeout).toBe(250)
+    t.client.destroy()
+    expect(abort).toHaveBeenCalledOnce()
+  })
+
+  it('卸载同步接管后，悬挂的旧 gzip 不阻塞恢复后的新块', async () => {
+    const cap = captureSend()
+    const gzip = vi.fn(fakeGzip).mockImplementationOnce(() => new Promise(() => {}))
+    const rec = new ReplayRecorder({
+      appKey: 'app-1', uploadEnabled: true, eventsPerChunk: 1, send: cap.send, gzip
+    })
+    rec.bindSession('s1', true)
+    rec.push(fakeEvent(1, 1))
+    rec.flushFinal()
+    rec.push(fakeEvent(2, 2))
+    await settle()
+    expect(cap.calls.map(({ payload }) => [payload.seq, payload.gzip])).toEqual([[0, false], [1, true]])
+    rec.destroy()
   })
 })

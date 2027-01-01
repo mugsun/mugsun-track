@@ -12,7 +12,6 @@ export interface GeoPluginOptions {
 }
 
 const SCALE = 4
-const SESSION_DONE = new Set<string>()
 
 function round4(n: number): number {
   return Math.round(n * 10 ** SCALE) / 10 ** SCALE
@@ -51,7 +50,7 @@ function asSuper(fix: GeoFix): Props | null {
 
 /**
  * 精确位置：开关由 /track/config geoEnabled 下发（默认关，下次启动生效）。
- * 每会话至多征求一次定位，成功后写入超属性 geo_lon/geo_lat（约 11m）；拒绝/失败静默。
+ * 每次启用期间每会话至多征求一次定位，成功后写入超属性 geo_lon/geo_lat；拒绝/失败静默。
  * 不在默认插件集；宿主显式注册后本开关才接管启停。
  */
 export function geoPlugin(pluginOpts: GeoPluginOptions = {}): TrackPlugin {
@@ -62,28 +61,34 @@ export function geoPlugin(pluginOpts: GeoPluginOptions = {}): TrackPlugin {
       const { client, options } = ctx
       if (options.geoEnabled !== true) return
 
-      const run = (sessionId: string | null): void => {
-        if (!sessionId || SESSION_DONE.has(sessionId)) return
-        SESSION_DONE.add(sessionId)
-        void locate()
-          .then((fix) => {
-            const props = fix ? asSuper(fix) : null
-            if (props) {
-              client.registerSuperProperties(props)
-            } else {
-              // 本会话定位失败/被拒：清掉遗留地理超属性，不让上一份坐标继续挂在后续事件上
-              client.unregisterSuperProperty('geo_lon')
-              client.unregisterSuperProperty('geo_lat')
-              client.unregisterSuperProperty('geo_acc')
-            }
-          })
-          .catch(() => {
-            // 定位 API 异常不影响主采集
-          })
+      let generation = 0
+      const clear = () => {
+        generation++
+        client.unregisterSuperProperty('geo_lon')
+        client.unregisterSuperProperty('geo_lat')
+        client.unregisterSuperProperty('geo_acc')
+      }
+      const run = async (sessionId: string | null) => {
+        clear()
+        if (!sessionId) return
+        const origin = generation
+        let fix: GeoFix | null = null
+        try {
+          fix = await locate()
+        } catch {
+          // 定位异常与拒绝同样处理。
+        }
+        if (origin !== generation || client.peekSessionId() !== sessionId) return
+        const props = fix && asSuper(fix)
+        if (props) client.registerSuperProperties(props)
       }
 
-      run(client.getSessionId())
-      return client.onSessionChange(run)
+      void run(client.getSessionId())
+      const off = client.onSessionChange(run)
+      return () => {
+        off()
+        clear()
+      }
     }
   }
 }

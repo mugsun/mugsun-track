@@ -170,3 +170,33 @@ describe('Vue 集成', () => {
     expect(exposed[0]?.event).toBe('banner_show')
   })
 })
+
+describe('Vue Router 首次导航', () => {
+  it.each(['ready', 'pending', 'hash'])('%s 首屏和首次 afterEach 只计一次', async (mode) => {
+    const original = window.location.href
+    const router = makeRouter()
+    const route = { path: '/v1', matched: [{ path: '/:v1' }] }
+    window.history.replaceState({}, '', mode === 'hash' ? '/#/v1?s1=v1' : '/s1/v1#s1')
+    router.currentRoute.value = mode === 'ready' ? route : { path: '/', matched: [] }
+    if (mode === 'pending') router.options = { history: { location: '/v1#s1' } }
+    const { client } = installApp(router, { appKey: 'app-1', endpoint: 'https://api.example.test' })
+    try {
+      router.navigate(route)
+      await client.flush()
+      const views = allEvents(sent).filter((e) => e.event === '$pageview')
+      expect(views).toHaveLength(1)
+      expect(views[0].props.url_path).toBe('/v1')
+      if (mode === 'ready') expect(views[0].props.route_path).toBe('/:v1')
+      expect(allEvents(sent).filter((e) => e.event === '$pageleave')).toHaveLength(0)
+      router.navigate({ path: '/s1' })
+      await client.flush()
+      expect(allEvents(sent).filter((e) => e.event === '$pageview')).toHaveLength(2)
+      const leaves = allEvents(sent).filter((e) => e.event === '$pageleave')
+      expect(leaves).toHaveLength(1)
+      expect(leaves[0].props.route_path).toBe('/:v1')
+    } finally {
+      client.destroy()
+      window.history.replaceState({}, '', original)
+    }
+  })
+})

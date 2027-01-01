@@ -76,6 +76,9 @@ class FakeXHR {
     list.push(fn)
     this.listeners.set(type, list)
   }
+  removeEventListener(type: string, fn: () => void) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((item) => item !== fn))
+  }
   getResponseHeader(name: string): string | null {
     return this.responseHeaders[name.toLowerCase()] ?? null
   }
@@ -153,6 +156,20 @@ describe('api-monitor 开关（默认关，本地显式设置优先）', () => {
 // ---------------------------------------------------------------- ② 事件字段（fetch/XHR 双路径）
 
 describe('api-monitor 事件采集（fetch/XHR 同口径）', () => {
+  it('复用 XHR 时每次只记一条，排除 SDK 圈选草稿请求', async () => {
+    useFakeXhr()
+    const t = setup()
+    const xhr = new FakeXHR()
+    for (const path of ['/a', '/b', '/track/visual/draft']) {
+      xhr.open('POST', 'https://api.example.test' + path)
+      xhr.send()
+      xhr.fire('loadend')
+    }
+    await t.client.flush()
+    const api = allEvents(t.sent).filter((e) => e.event === 'api_request')
+    expect(api.map((e) => e.props.url)).toEqual(['https://api.example.test/a', 'https://api.example.test/b'])
+  })
+
   it('fetch：method/url(含查询串，敏感键脱敏)/status/耗时/响应大小/page 公共属性', async () => {
     const cap = captureBodySend()
     window.fetch = (async () =>
@@ -875,5 +892,418 @@ describe('api-monitor 配置下发（下次启动生效）', () => {
     const t3 = createTestClient({}, { kv: t.kv })
     expect(t3.client.options.apiMonitorEnabled).toBe(false)
     expect(t3.client.options.apiBodyEnabled).toBe(false)
+  })
+})
+
+describe('API 请求上下文与独立上传', () => {
+  const url = 'https://api.example.test/v1'
+  const original = window.fetch
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    window.fetch = original
+  })
+
+  function streamed(chunks: Uint8Array[], stall = false) {
+    const response = jsonResponse('{}')
+    const text = vi.fn(async () => '{}')
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    const read = vi.fn(async () => {
+      const value = chunks.shift()
+      if (!value && stall) return new Promise<never>(() => {})
+      return { done: !value, value }
+    })
+    const body = { getReader: () => ({ read, cancel, releaseLock: vi.fn() }) }
+    vi.spyOn(response, 'clone').mockReturnValue({ text, body } as unknown as Response)
+    window.fetch = async () => response
+    return { response, text, read, cancel }
+  }
+
+  it.each([false, true])('实际跨块 UTF-8 字节数超限=%s，不多读一块也不消费宿主响应', async overflow => {
+    const bytes = new TextEncoder().encode('"一"')
+    const chunks = [bytes.slice(0, 2), bytes.slice(2)]
+    if (overflow) chunks.push(bytes)
+    const { response, text, read, cancel } = streamed(chunks)
+    const cap = captureBodySend()
+    const t = setup({ apiBodyEnabled: true, apiBodyMaxBytes: bytes.length - Number(overflow) },
+      { send: cap.send, gzip: null })
+    expect(await window.fetch(url)).toBe(response)
+    await settle()
+    await t.client.flush()
+    expect(response.bodyUsed).toBe(false)
+    expect(await response.text()).toBe('{}')
+    expect(text).not.toHaveBeenCalled()
+    expect(read).toHaveBeenCalledTimes(overflow ? 2 : 3)
+    expect(cancel).toHaveBeenCalledTimes(overflow ? 1 : 0)
+    const event = allEvents(t.sent).find(e => e.event === 'api_request')!
+    if (overflow) {
+      expect(event.props.body_skipped).toBe('size')
+      expect(cap.calls).toHaveLength(0)
+    } else {
+      expect(event.props.body_ref).toBe(event.event_id)
+      expect(decodeBody(cap.calls[0].payload)).toBe('"一"')
+    }
+  })
+
+  it.each(['timeout', 'optOut', 'destroy'] as const)('%s 立即取消停滞副本，取消本身无需完成', async end => {
+    vi.useFakeTimers()
+    const { response, read, cancel } = streamed([], true)
+    const cap = captureBodySend()
+    const t = setup({ apiBodyEnabled: true, requestTimeout: 10 }, { send: cap.send, gzip: null })
+    expect(await window.fetch(url)).toBe(response)
+    expect(read).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(9)
+    expect(cancel).not.toHaveBeenCalled()
+    if (end === 'timeout') await vi.advanceTimersByTimeAsync(1)
+    else t.client[end]()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(response.bodyUsed).toBe(false)
+    await t.client.flush()
+    expect(cap.calls).toHaveLength(0)
+    expect(allEvents(t.sent).filter(e => e.event === 'api_request')).toHaveLength(end === 'timeout' ? 1 : 0)
+  })
+
+  it('api_request 的回执因队龄过期而失败时不上传响应体', async () => {
+    const cap = captureBodySend()
+    window.fetch = async () => jsonResponse('{}')
+    const t = setup({ apiBodyEnabled: true, queueMaxAge: 1, beforeSend: async event => {
+      t.clock.advance(2)
+      return event
+    } }, { send: cap.send, gzip: null })
+    await window.fetch(url)
+    await settle()
+    await t.client.flush()
+    expect(cap.calls).toHaveLength(0)
+    expect(allEvents(t.sent).some(e => e.event === 'api_request')).toBe(false)
+  })
+
+  function change(t: TestClient, boundary: string) {
+    if (boundary === 'consent') {
+      t.client.optOut()
+      t.client.optIn()
+    } else if (boundary === 'identity') {
+      t.client.reset()
+      t.client.identify('v2')
+    } else {
+      t.clock.advance(24 * 60 * 60 * 1000)
+      t.client.getSessionId()
+    }
+  }
+
+  it.each(['consent', 'identity', 'session'])('延迟 fetch、XHR 与已开始读体均不能跨越 %s', async (boundary) => {
+    useFakeXhr()
+    const cap = captureBodySend()
+    let finish!: (value: Response) => void
+    let read!: (value: string) => void
+    const late = jsonResponse('{}')
+    const clone = vi.spyOn(late, 'clone')
+    const pending = jsonResponse('{}')
+    const text = vi.fn(() => new Promise<string>((resolve) => { read = resolve }))
+    vi.spyOn(pending, 'clone').mockReturnValue({ text } as unknown as Response)
+    window.fetch = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+      .mockResolvedValueOnce(pending)
+      .mockImplementation(async () => jsonResponse('{}'))
+    const t = setup({ apiBodyEnabled: true }, { send: cap.send, gzip: null })
+    t.client.identify('v1')
+    const track = vi.spyOn(t.client, 'track')
+    const receipt = vi.spyOn(t.client, 'trackWithReceipt')
+    const first = window.fetch(url)
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', url)
+    xhr.send()
+    const req = FakeXHR.instances[0]
+    req.responseHeaders['content-type'] = 'application/json'
+    const readXhr = vi.fn(() => '{}')
+    Object.defineProperty(req, 'responseText', { get: readXhr })
+    expect(await window.fetch(url)).toBe(pending)
+    expect(text).toHaveBeenCalledOnce()
+    change(t, boundary)
+    finish(late)
+    req.fire('loadend')
+    read('{}')
+    expect(await first).toBe(late)
+    await settle()
+    expect(clone).not.toHaveBeenCalled()
+    expect(readXhr).not.toHaveBeenCalled()
+    expect(track.mock.calls.filter(([event]) => event === 'api_request')).toHaveLength(0)
+    expect(receipt).not.toHaveBeenCalled()
+    expect(cap.calls).toHaveLength(0)
+    await window.fetch(url)
+    await settle()
+    expect(cap.calls).toHaveLength(1)
+  })
+
+  it.each(['optOut', 'destroy'] as const)('%s 同步终止独立上传，迟到失败不降级也不重试', async (stop) => {
+    vi.useFakeTimers()
+    useFakeXhr()
+    let reject!: () => void
+    const signals: AbortSignal[] = []
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith('/track/api-body')) return jsonResponse('{}')
+      signals.push(init!.signal!)
+      return new Promise((_, fail) => { reject = fail })
+    }
+    const t = setup({ apiBodyEnabled: true, requestTimeout: 500 }, { gzip: null })
+    await window.fetch(url)
+    await settle()
+    expect(signals[0].aborted).toBe(false)
+    t.client[stop]()
+    expect(signals[0].aborted).toBe(true)
+    reject()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(FakeXHR.instances).toHaveLength(0)
+    expect(signals).toHaveLength(1)
+  })
+
+  it('独立上传超时即 abort，不补 XHR', async () => {
+    vi.useFakeTimers()
+    useFakeXhr()
+    let signal!: AbortSignal
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith('/track/api-body')) return jsonResponse('{}')
+      signal = init!.signal!
+      return new Promise(() => {})
+    }
+    setup({ apiBodyEnabled: true, requestTimeout: 250 }, { gzip: null, maxRetries: 0 })
+    await window.fetch(url)
+    await vi.advanceTimersByTimeAsync(249)
+    expect(signal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(signal.aborted).toBe(true)
+    expect(FakeXHR.instances).toHaveLength(0)
+  })
+
+  it('上传开始后切换用户，迟到的拒绝不能降级或重试', async () => {
+    vi.useFakeTimers()
+    useFakeXhr()
+    let reject!: () => void
+    const body = vi.fn(() => new Promise<Response>((_, fail) => { reject = fail }))
+    window.fetch = async (input) => String(input).endsWith('/track/api-body') ? body() : jsonResponse('{}')
+    const t = setup({ apiBodyEnabled: true }, { gzip: null })
+    await window.fetch(url)
+    await settle()
+    change(t, 'identity')
+    reject()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(FakeXHR.instances).toHaveLength(0)
+    expect(body).toHaveBeenCalledOnce()
+  })
+
+  it.each(['null', 'false', 'timeout', 'accept', 'identity', 'session'])('等待异步事件回执 %s 再决定上传', async (mode) => {
+    vi.useFakeTimers()
+    const cap = captureBodySend()
+    window.fetch = async () => jsonResponse('{}')
+    let finish!: () => void
+    const t = setup({
+      apiBodyEnabled: true,
+      beforeSendTimeoutMs: 250,
+      beforeSend: (event) => event.event !== 'api_request' ? event : new Promise((resolve) => {
+        finish = () => resolve(mode === 'null' ? null : mode === 'false' ? false : event)
+      })
+    }, { send: cap.send, gzip: null })
+    await window.fetch(url)
+    await settle()
+    expect(cap.calls).toHaveLength(0)
+    if (mode === 'timeout') await vi.advanceTimersByTimeAsync(251)
+    if (mode === 'identity' || mode === 'session') change(t, mode)
+    finish()
+    await settle()
+    await t.client.flush()
+    expect(cap.calls).toHaveLength(mode === 'accept' ? 1 : 0)
+    const events = allEvents(t.sent).filter((e) => e.event === 'api_request')
+    if (mode !== 'accept') expect(events).toHaveLength(0)
+    if (mode === 'accept') {
+      expect(events).toHaveLength(1)
+      expect(events[0].event_id).toBe(cap.calls[0].payload.event_id)
+      expect(events[0].props.body_ref).toBe(events[0].event_id)
+    }
+  })
+
+  it('两个实例共用包装，先销毁 A，B 继续收到 fetch 和 XHR，最后精确恢复', async () => {
+    useFakeXhr()
+    const original = window.fetch = async () => jsonResponse('{}')
+    const { open, send } = FakeXHR.prototype
+    const a = setup()
+    const hooked = window.fetch
+    const b = setup()
+    expect(window.fetch).toBe(hooked)
+    await window.fetch(url)
+    a.client.destroy()
+    expect(window.fetch).toBe(hooked)
+    await window.fetch(url)
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', url)
+    xhr.send()
+    FakeXHR.instances[0].fire('loadend')
+    await b.client.flush()
+    expect(allEvents(b.sent).filter((e) => e.event === 'api_request')).toHaveLength(3)
+    b.client.destroy()
+    expect(window.fetch).toBe(original)
+    expect(FakeXHR.prototype.open).toBe(open)
+    expect(FakeXHR.prototype.send).toBe(send)
+  })
+
+  it('存储、监听器、上下文和 clone 错误不改变宿主响应或网络错误，也不产生未处理拒绝', async () => {
+    useFakeXhr()
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      const fail = () => { throw new Error('v1') }
+      const res = jsonResponse('{}')
+      const clone = vi.spyOn(res, 'clone').mockImplementation(fail)
+      const err = new Error('s1')
+      window.fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(res).mockRejectedValueOnce(err)
+      const a = setup()
+      vi.spyOn(a.client, 'captureContext').mockImplementation(fail)
+      const contextProvider = vi.fn(fail)
+      const listener = vi.fn(fail)
+      const b = setup()
+      const healthy = createTestClient({
+        apiMonitorEnabled: true, apiBodyEnabled: true, plugins: [apiMonitorPlugin()]
+      }, { contextProvider })
+      healthy.client.onSessionChange(listener)
+      vi.spyOn(b.kv, 'getItem').mockImplementation(fail)
+      vi.spyOn(b.kv, 'removeItem').mockImplementation(fail)
+      const c = setup({ apiBodyEnabled: true })
+      vi.spyOn(c.client, 'track').mockImplementation(fail)
+      expect(await window.fetch(url)).toBe(res)
+      expect(clone).toHaveBeenCalled()
+      await expect(window.fetch(url)).rejects.toBe(err)
+      const xhr = new XMLHttpRequest()
+      xhr.open('GET', url)
+      xhr.send()
+      expect(() => FakeXHR.instances[0].fire('loadend')).not.toThrow()
+      b.client.reset()
+      expect(listener).toHaveBeenCalled()
+      expect(contextProvider).toHaveBeenCalled()
+      expect(b.kv.getItem).toHaveBeenCalled()
+      expect(b.kv.removeItem).toHaveBeenCalled()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it.each(['gzip', 'send'])('%s 停滞时最多保留 64 项，释放后可再次接收', async (stage) => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const send = vi.fn(async () => {
+      if (stage === 'send') await gate
+      return 'ok' as const
+    })
+    const uploader = new ApiBodyUploader({
+      appKey: 'app-1', send,
+      gzip: async (raw) => {
+        if (stage === 'gzip') await gate
+        return fakeGzip(raw)
+      }
+    })
+    for (let i = 0; i < 1000; i++) uploader.push('{}', 'v1')
+    await settle()
+    expect(send).toHaveBeenCalledTimes(stage === 'gzip' ? 0 : 1)
+    release()
+    await settle(600)
+    expect(send).toHaveBeenCalledTimes(64)
+    uploader.push('{}', 'v1')
+    await settle()
+    expect(send).toHaveBeenCalledTimes(65)
+    uploader.destroy()
+  })
+
+  it('单条配置超过总预算时仍可采集小响应', async () => {
+    const cap = captureBodySend()
+    window.fetch = async () => jsonResponse('{}')
+    setup({ apiBodyEnabled: true, apiBodyMaxBytes: 16 * 1024 * 1024 }, { send: cap.send, gzip: null })
+    await window.fetch(url)
+    await settle()
+    expect(cap.calls).toHaveLength(1)
+  })
+
+  it('读体停滞时在 clone 前限流，超限请求仍有元数据', async () => {
+    const cap = captureBodySend()
+    const read = vi.fn(() => new Promise<string>(() => {}))
+    const response = jsonResponse('{}')
+    const clone = vi.spyOn(response, 'clone').mockReturnValue({ text: read } as unknown as Response)
+    window.fetch = async () => response
+    const t = setup({ apiBodyEnabled: true }, { send: cap.send, gzip: null })
+    for (let i = 0; i < 10; i++) expect(await window.fetch(url)).toBe(response)
+    await t.client.flush()
+    expect(clone).toHaveBeenCalledTimes(8)
+    expect(cap.calls).toHaveLength(0)
+    const overflow = allEvents(t.sent).filter((e) => e.event === 'api_request')
+    expect(overflow).toHaveLength(2)
+    expect(overflow.every((e) => !e.props.body_ref)).toBe(true)
+  })
+
+  it.each(['identity', 'consent'])('退避中的请求与排队体不跨越 %s，新请求可继续上传', async (boundary) => {
+    vi.useFakeTimers()
+    const cap = captureBodySend()
+    cap.state.outcomes.push('retry')
+    window.fetch = async () => jsonResponse('{}')
+    const t = setup({ apiBodyEnabled: true }, { send: cap.send, gzip: null })
+    await window.fetch(url)
+    await window.fetch(url)
+    await settle()
+    expect(cap.calls).toHaveLength(1)
+    change(t, boundary)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(cap.calls).toHaveLength(1)
+    await window.fetch(url)
+    await settle()
+    expect(cap.calls).toHaveLength(2)
+  })
+
+  it('同一订阅者读体拒绝、事件回执拒绝和发送实现抛错都不改变宿主结果', async () => {
+    const failed = new Error('v1')
+    const response = jsonResponse('{}')
+    vi.spyOn(response, 'clone')
+      .mockReturnValueOnce({ text: async () => { throw failed } } as unknown as Response)
+      .mockReturnValue({ text: async () => '{}' } as unknown as Response)
+    const send = vi.fn(() => { throw failed })
+    const result = Promise.resolve(response)
+    window.fetch = () => result
+    const t = setup({ apiBodyEnabled: true }, { gzip: null, send, maxRetries: 0 })
+    vi.spyOn(t.client, 'trackWithReceipt').mockRejectedValueOnce(failed)
+    for (let i = 0; i < 3; i++) {
+      const host = window.fetch(url)
+      expect(host).toBe(result)
+      expect(await host).toBe(response)
+      await settle()
+    }
+    expect(send).toHaveBeenCalledOnce()
+    await t.client.flush()
+    expect(allEvents(t.sent).filter((e) => e.event === 'api_request')).toHaveLength(2)
+  })
+
+  it('XHR 同步失败保留原异常，复用时不会触发遗留回调', async () => {
+    useFakeXhr()
+    const failed = new Error('s1')
+    vi.spyOn(FakeXHR.prototype, 'send').mockImplementationOnce(() => { throw failed })
+    const t = setup()
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', url)
+    expect(() => xhr.send()).toThrow(failed)
+    xhr.open('GET', url)
+    xhr.send()
+    FakeXHR.instances[0].fire('loadend')
+    await t.client.flush()
+    expect(allEvents(t.sent).filter((e) => e.event === 'api_request')).toHaveLength(1)
+  })
+
+  it('发送中已膨胀的 base64 和待编码体共享 8 MiB', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const send = vi.fn(async () => { await gate; return 'ok' as const })
+    const uploader = new ApiBodyUploader({ appKey: 'app-1', send })
+    const raw = JSON.stringify('v'.repeat(1024 * 1024 - 2))
+    uploader.push(raw, 's1')
+    await settle()
+    for (let i = 0; i < 10; i++) uploader.push(raw, 'v1')
+    release()
+    await settle(100)
+    expect(send).toHaveBeenCalledTimes(7)
+    uploader.destroy()
   })
 })

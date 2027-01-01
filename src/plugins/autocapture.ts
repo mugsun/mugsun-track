@@ -1,7 +1,7 @@
 import type { PluginContext, Props, TrackPlugin } from '../types'
 import { redactSensitiveUrl, truncate } from '../core/utils'
+import { createIsMasked, elementText } from './element-text'
 
-const ALWAYS_MASK = 'input[type="password"], [data-track-mask]'
 const CLICKABLE =
   'a, button, input[type="submit"], input[type="button"], [role="button"], [data-track-click]'
 
@@ -17,19 +17,7 @@ export function autocapturePlugin(): TrackPlugin {
       if (typeof document === 'undefined') return
       const { client, options } = ctx
 
-      // 固定屏蔽（密码框/data-track-mask）单独判、自定义选择器逐条判：
-      // 拼成一条整段交给 closest 时，任意一段非法整段抛错并被当未屏蔽——密码框与屏蔽区点击一起漏采
-      const safeClosest = (el: Element, selector: string): boolean => {
-        try {
-          return !!el.closest(selector)
-        } catch {
-          return false
-        }
-      }
-      const isMasked = (el: Element): boolean => {
-        if (safeClosest(el, ALWAYS_MASK)) return true
-        return options.maskSelectors.some((sel) => safeClosest(el, sel))
-      }
+      const isMasked = createIsMasked(options.maskSelectors)
 
       const elementProps = (el: Element): Props => {
         const props: Props = { tag: el.tagName.toLowerCase() }
@@ -37,11 +25,8 @@ export function autocapturePlugin(): TrackPlugin {
         if (id) props.element_id = truncate(id, 128)
         const cls = (el.getAttribute('class') ?? '').trim()
         if (cls) props.element_class = truncate(cls, 128)
-        const isFormField = /^(input|textarea|select)$/i.test(el.tagName)
-        if (!isFormField) {
-          const text = (el.textContent ?? '').trim()
-          if (text) props.element_text = truncate(text, 64)
-        }
+        const text = elementText(el, isMasked)
+        if (text) props.element_text = text
         if (el.tagName === 'A') {
           const href = el.getAttribute('href')
           if (href) props.href = truncate(redactSensitiveUrl(href), 512)

@@ -4,7 +4,6 @@ import type {
   ResolvedTrackOptions,
   TrackPlugin
 } from '../../types'
-import { createBrowserTransportDeps } from '../../adapters'
 import { isSampled } from '../../core/sampler'
 import { redactSensitiveUrl } from '../../core/utils'
 import { Transport, type TransportDeps } from '../../core/transport'
@@ -187,14 +186,50 @@ const ALWAYS_BLOCK = [
   '[autocomplete="one-time-code"]'
 ].join(', ')
 
+// 独立入口只需要布尔回执，不加载事件队列、浏览器存储或 collect 回执解析。
+function replayTransport(): TransportDeps {
+  return {
+    beacon: (url, body) => navigator.sendBeacon?.(url, new Blob([body], { type: 'application/json' })),
+    fetch: (url, init) => fetch(url, { ...init, method: 'POST', credentials: 'omit' }),
+    xhr: (url, body, headers, timeout, signal) => new Promise<boolean>((resolve) => {
+      const xhr = new XMLHttpRequest()
+      const abort = () => {
+        finish()
+        xhr.abort()
+      }
+      const finish = (ok = false) => {
+        signal?.removeEventListener('abort', abort)
+        resolve(ok)
+      }
+      xhr.open('POST', url)
+      xhr.timeout = timeout ?? 10000
+      for (const name of Object.keys(headers)) xhr.setRequestHeader(name, headers[name])
+      xhr.onload = () => finish(xhr.status >= 200 && xhr.status < 300)
+      xhr.onerror = xhr.ontimeout = xhr.onabort = () => finish()
+      signal?.addEventListener('abort', abort)
+      if (signal?.aborted) abort()
+      else xhr.send(body)
+    }),
+    gzip: typeof CompressionStream === 'function'
+      ? (body) => new Response(new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()
+      : undefined
+  }
+}
+
 /** 默认发送：独立 Transport（不复用事件队列）；压缩在 payload 字段级完成，传输层不再二次 gzip */
-function createDefaultSend(options: ResolvedTrackOptions, deps: TransportDeps) {
+function createDefaultSend(
+  options: ResolvedTrackOptions,
+  deps: TransportDeps,
+  canSend: () => boolean,
+  teardowns: Set<() => void>
+) {
   const getHeaders = (): Record<string, string> => {
     const h = options.headers
     return typeof h === 'function' ? h() : (h ?? {})
   }
   const transport = new Transport(`${options.endpoint}/track/replay`, deps, getHeaders)
-  return transport.send.bind(transport)
+  return (payload: ReplayChunkPayload, opts: { preferBeacon: boolean }) =>
+    transport.send(payload, { ...opts, canSend, teardowns, requestTimeout: options.requestTimeout })
 }
 
 /**
@@ -215,13 +250,16 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
       // 总开关关闭则无上传路径：不录（远端开启后下次启动生效）
       if (!options.replayEnabled) return
 
-      const { gzip, ...deps } = createBrowserTransportDeps()
+      const { gzip, ...deps } = replayTransport()
+      let destroyed = false
+      const canRecord = () => !destroyed && client.isEnabled()
+      const requests = new Set<() => void>()
       const recorder = new ReplayRecorder({
         appKey: options.appKey,
         uploadEnabled: options.replayEnabled,
-        send: pluginOpts.send ?? createDefaultSend(options, deps),
+        send: pluginOpts.send ?? createDefaultSend(options, deps, canRecord, requests),
         gzip: pluginOpts.gzip === null ? undefined : (pluginOpts.gzip ?? gzip),
-        canRecord: () => client.isEnabled(),
+        canRecord,
         chunkIntervalMs: pluginOpts.chunkIntervalMs,
         eventsPerChunk: pluginOpts.eventsPerChunk,
         bufferMaxAge: pluginOpts.bufferMaxAge,
@@ -263,7 +301,6 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
       recorder.start()
 
       // 懒加载 rrweb：回放录制实现不进主入口首包
-      let destroyed = false
       let stopRecord: (() => void) | undefined
       const start = async () => {
         try {
@@ -274,7 +311,7 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
             const mod = await import('rrweb')
             record = mod.record as unknown as ReplayRecordFn
           }
-          if (destroyed) return
+          if (!canRecord()) return
           stopRecord = record({
             emit: (event) => recorder.push(redactReplayUrls(redactMetaHref(event))),
             // 输入值默认遮罩（maskAllInputs 默认 true，接入方显式传 false 才录原文）；
@@ -300,13 +337,14 @@ export function replayPlugin(pluginOpts: ReplayPluginOptions = {}): TrackPlugin 
 
       return () => {
         destroyed = true
-        stopRecord?.()
         offSession()
         offError()
         window.removeEventListener('pagehide', onPageHide)
         document.removeEventListener('visibilitychange', onVisibility)
         if (client.replay === controller) client.replay = null
         recorder.destroy()
+        for (const cancel of requests) cancel()
+        stopRecord?.()
       }
     }
   }

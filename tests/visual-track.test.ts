@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { visualTrack } from '../src/plugins/visual-track'
+import { autocapturePlugin } from '../src/plugins/autocapture'
 import type { TrackOptions, VisualRule } from '../src/types'
 import { allEvents, createTestClient, destroyAllClients, type TestClient } from './helpers'
 
@@ -37,7 +38,36 @@ async function eventsOf(t: TestClient, event: string) {
 
 // ---------------------------------------------------------------- 正常模式
 
+function mixedButton() {
+  const btn = document.createElement('button')
+  btn.id = 'mixed'
+  btn.innerHTML = 'a<span><span data-track-mask><b>v1</b></span></span><span class="skip">' +
+    'x'.repeat(140) + '</span><textarea>v2</textarea><select><option>v3</option></select>' +
+    '<span contenteditable="true"><b>v4</b></span><span data-track-exclude>v5</span>b'
+  const input = document.createElement('input')
+  input.value = 'v6'
+  input.appendChild(document.createTextNode('v7'))
+  btn.appendChild(input)
+  document.body.appendChild(btn)
+  return btn
+}
+
 describe('visual-track 正常模式（visualRules 命中上报）', () => {
+  it('自动点击与圈选均跳过被屏蔽的后代，匹配也不使用屏蔽文字', async () => {
+    const t = createTestClient({
+      maskSelectors: ['[', '.skip'],
+      plugins: [autocapturePlugin(), visualTrack()],
+      visualRules: [
+        { event: 'hit', selector: '#mixed' },
+        { event: 'hidden', selector: '#mixed', matchText: 'v1' }
+      ]
+    })
+    click(mixedButton())
+    await t.client.flush()
+    expect(allEvents(t.sent).filter((e) => e.event !== '$session_start')
+      .map((e) => [e.event, e.props.element_text])).toEqual([['$click', 'ab'], ['hit', 'ab']])
+  })
+
   it('规则命中 → client.track 正确事件名与 props（element_text 截 64）', async () => {
     const btn = document.createElement('button')
     btn.id = 'buy'
@@ -168,6 +198,20 @@ function panelControls(panel: HTMLElement) {
 }
 
 describe('visual-track inspect 模式（__mst_inspect 圈选）', () => {
+  it('草稿 match_text 在截断前剔除屏蔽区、表单项与编辑区', async () => {
+    window.location.href = INSPECT_URL
+    const fetch = vi.fn().mockResolvedValue(new Response(''))
+    window.fetch = fetch as unknown as typeof window.fetch
+    createTestClient({ plugins: [visualTrack()], maskSelectors: ['.skip'] })
+    click(mixedButton())
+    const { input, submitBtn } = panelControls(uiParts().panel)
+    input.value = 'v1'
+    input.dispatchEvent(new window.Event('input'))
+    click(submitBtn)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    expect(JSON.parse(fetch.mock.calls[0][1].body).match_text).toBe('ab')
+  })
+
   it('URL 带 __mst_inspect 即激活：浮层创建、悬停高亮、屏蔽元素不高亮', () => {
     window.location.href = INSPECT_URL
     createTestClient({ plugins: [visualTrack()] })
@@ -343,5 +387,55 @@ describe('visual-track inspect 模式（__mst_inspect 圈选）', () => {
     window.location.href = BASE_URL
     createTestClient({ plugins: [visualTrack()], visualRules: [] })
     expect(document.querySelector('[data-mst-inspect-ui]')).toBeNull()
+  })
+})
+
+describe('圈选草稿的请求生命周期', () => {
+  afterEach(() => vi.useRealTimers())
+
+  function start() {
+    vi.useFakeTimers()
+    window.location.href = 'https://api.example.test/v1?__mst_inspect=tok-a'
+    let reject!: () => void
+    const fetch = vi.fn<typeof window.fetch>(() => new Promise((_, fail) => { reject = fail }))
+    window.fetch = fetch
+    const { client } = createTestClient({ requestTimeout: 250, plugins: [visualTrack()] })
+    click(mixedButton())
+    const { panel, toast } = uiParts()
+    const { input, submitBtn } = panelControls(panel)
+    input.value = 'v1'
+    input.dispatchEvent(new window.Event('input'))
+    click(submitBtn)
+    const signal = fetch.mock.calls[0][1]!.signal!
+    return { client, fetch, signal, reject, toast }
+  }
+
+  it.each(['optOut', 'destroy'] as const)('%s 同步中止请求，迟到失败不会重试或更新面板', async (stop) => {
+    const fallback = vi.spyOn(XMLHttpRequest.prototype, 'send')
+    try {
+      const { client, fetch, signal, reject, toast } = start()
+      expect(signal.aborted).toBe(false)
+      client[stop]()
+      expect(signal.aborted).toBe(true)
+      reject()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(fallback).not.toHaveBeenCalled()
+      expect(toast.textContent).toBe('')
+    } finally {
+      fallback.mockRestore()
+    }
+  })
+
+  it('每次尝试受 requestTimeout 约束，即使 fetch 忽略 abort 也能结束', async () => {
+    const { fetch, signal, toast } = start()
+    await vi.advanceTimersByTimeAsync(249)
+    expect(signal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(signal.aborted).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(fetch.mock.calls[1][1]!.signal!.aborted).toBe(true)
+    expect(toast.textContent).toContain('提交失败')
   })
 })

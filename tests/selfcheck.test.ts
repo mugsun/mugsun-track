@@ -350,7 +350,7 @@ describe('createTracker', () => {
           code: 200,
           data:
             bodies.length === 1
-              ? { accepted: true, received: 2, accepted_ids: ['c', 'a'] }
+            ? { accepted: true, received: 3, accepted_ids: ['c', batch[0].event_id, 'a'] }
               : { acceptedIds: ['b'] }
         })
       )
@@ -367,7 +367,7 @@ describe('createTracker', () => {
       expect(await client.flush()).toBe(false)
       expect(client.queueSize).toBe(1)
       await vi.advanceTimersByTimeAsync(1000)
-      expect(bodies).toEqual([['a', 'b', 'c'], ['b']])
+      expect(bodies).toEqual([[expect.any(String), 'a', 'b', 'c'], ['b']])
       expect(client.queueSize).toBe(0)
     } finally {
       client.destroy()
@@ -379,24 +379,77 @@ describe('createTracker', () => {
     { code: 200, data: { accepted: 0, received: 0, rejected: 2 } },
     { code: 200, data: { accepted: 1, received: 1, rejected: 1 } },
     { accepted: 1, received: 1 }
-  ])('collect OTLP PartialSuccess 回执 %j 整批确认出队，不因去重或跳过死循环', async (ack) => {
+  ])('collect 数量回执 %j 只确认前缀，零进展时也只安排一次退避', async (ack) => {
+    vi.useFakeTimers()
+    const batches: string[][] = []
     vi.stubGlobal('CompressionStream', undefined)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response(JSON.stringify(ack)))
-    )
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const batch = JSON.parse(String(init.body)).events as Array<{ event_id: string }>
+      batches.push(batch.map((e) => e.event_id))
+      return batches.length === 1
+        ? new Response(JSON.stringify(ack))
+        : new Response(null, { status: 204 })
+    })
     const client = createTracker({
       appKey: 'ack',
-      endpoint: 'https://t.example.com',
+      endpoint: 'https://api.example.test',
       plugins: [],
       fetchRemoteConfig: false
     })
-    client.getSessionId()
-    client.track('first')
-    client.track('second')
-    expect(await client.flush()).toBe(true)
-    expect(client.queueSize).toBe(0)
-    client.destroy()
+    try {
+      client.getSessionId()
+      client.track('first')
+      client.track('second')
+      expect(await client.flush()).toBe(false)
+      const count = ack.data?.received ?? ack.received!
+      const tail = batches[0].slice(count)
+      expect(client.queueSize).toBe(tail.length)
+      await vi.advanceTimersByTimeAsync(999)
+      expect(batches).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(batches.slice(1).flat()).toEqual(tail)
+      expect(client.queueSize).toBe(0)
+    } finally {
+      client.destroy()
+      vi.useRealTimers()
+    }
+  })
+
+  it('旧页面监听即使已被取出，撤回再授权、销毁后也不能发新事件', async () => {
+    vi.stubGlobal('navigator', { language: 'en' })
+    const added = vi.spyOn(window, 'addEventListener')
+    const visible = vi.spyOn(document, 'addEventListener')
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    const client = createTracker({
+      appKey: 'app-a',
+      endpoint: 'https://api.example.test',
+      plugins: [],
+      fetchRemoteConfig: false
+    })
+    try {
+      const hide = added.mock.calls.find(([type]) => type === 'pagehide')![1] as EventListener
+      const change = visible.mock.calls.find(
+        ([type]) => type === 'visibilitychange'
+      )![1] as EventListener
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      client.optOut()
+      client.grantConsent()
+      await client.flush()
+      client.track('evt-1')
+      const beacon = vi.spyOn(client, 'flushBeacon')
+      hide(new Event('pagehide'))
+      change(new Event('visibilitychange'))
+      client.destroy()
+      window.dispatchEvent(new Event('pagehide'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(beacon).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+    } finally {
+      client.destroy()
+      added.mockRestore()
+      visible.mockRestore()
+    }
   })
 
   it('浏览器入口收到 HTTP 413 batchMax 时自动拆批完成送达', async () => {
@@ -425,7 +478,8 @@ describe('createTracker', () => {
       client.getSessionId()
       for (const id of ['a', 'b', 'c']) client.track('item', {}, { eventId: id })
       expect(await client.flush()).toBe(true)
-      expect(batches).toEqual([['a', 'b', 'c'], ['a', 'b'], ['c']])
+      const startId = batches[0][0]
+      expect(batches).toEqual([[startId, 'a', 'b', 'c'], [startId, 'a'], ['b', 'c']])
       expect(client.queueSize).toBe(0)
     } finally {
       client.destroy()

@@ -1,4 +1,7 @@
+import { attempt } from './utils'
 import type { ResolvedTrackOptions } from '../types'
+
+type ErrorFlags = { name?: string; handled?: boolean; expected?: boolean } | null | undefined
 
 /**
  * 错误是否应被忽略（不上报 $error）。
@@ -10,18 +13,12 @@ export function isIgnoredError(
   error: unknown,
   message: string
 ): boolean {
-  if (options.skipHandledErrors && error && typeof error === 'object') {
-    const e = error as { name?: unknown; handled?: unknown; expected?: unknown }
-    if (e.name === 'HttpError' || e.handled === true || e.expected === true) return true
-  }
+  if (options.skipHandledErrors && (
+    (error as ErrorFlags)?.name === 'HttpError' ||
+    (error as ErrorFlags)?.handled === true ||
+    (error as ErrorFlags)?.expected === true
+  )) return true
   const rules = options.ignoreErrors
-  if (!rules) return false
-  if (typeof rules === 'function') {
-    try {
-      return rules(error, message) === true
-    } catch {
-      return false
-    }
-  }
-  return rules.some((r) => (typeof r === 'string' ? message.includes(r) : r.test(message)))
+  if (typeof rules === 'function') return attempt(() => rules(error, message)) === true
+  return !!rules?.some((r) => typeof r === 'string' ? message.includes(r) : new RegExp(r).test(message))
 }

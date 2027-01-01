@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventQueue, type EventQueueOptions } from '../src/core/queue'
-import { MemoryQueueStore } from '../src/core/storage'
+import { MemoryKeyValueStore, MemoryQueueStore } from '../src/core/storage'
 import type { TrackEvent } from '../src/types'
+import type { SendResult } from '../src/core/transport'
 import { FakeClock } from './helpers'
 
 function ev(id: string, ts?: number): TrackEvent {
@@ -56,6 +57,248 @@ describe('EventQueue', () => {
   })
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('原型同名的应用键各自持久化，同一应用跨实例按写入顺序清空', async () => {
+    const store = new MemoryQueueStore()
+    const first = setup({ store, appKey: '__proto__' }).queue
+    const second = setup({ store, appKey: 'constructor' }).queue
+    const peer = setup({ store, appKey: '__proto__' }).queue
+    expect(first.add(ev('v1'))).toBe(true)
+    expect(second.add(ev('v1'))).toBe(true)
+    await peer.clearAll()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await store.load('__proto__')).toEqual([])
+    expect(await store.load('constructor')).toEqual([ev('v1')])
+    await store.remove('constructor', ['v1'])
+    expect(await store.load('constructor')).toEqual([])
+    first.destroy()
+    second.destroy()
+    peer.destroy()
+  })
+
+  it.each(['put', 'remove', 'clear'] as const)('两队列共用 %s 屏障，失败墓碑直到成功清理才释放', async phase => {
+    const store = new MemoryQueueStore()
+    const kv = new MemoryKeyValueStore()
+    const clearKey = 'mst:v1:pending'
+    const opts = { store, kv, clearKey, appKey: 'v1', storageTimeoutMs: 10 }
+    const a = setup(opts).queue
+    const b = setup(opts).queue
+    await Promise.all([a.start(), b.start()])
+    let resume!: () => void
+    const gate = new Promise<void>(r => { resume = r })
+    const put = store.put.bind(store)
+    const remove = store.remove.bind(store)
+    const clear = store.clear.bind(store)
+    if (phase === 'put') vi.spyOn(store, 'put').mockImplementationOnce(async (...args) => {
+      await gate
+      await put(...args)
+    })
+    if (phase === 'remove') vi.spyOn(store, 'remove').mockImplementationOnce(async (...args) => {
+      await gate
+      await remove(...args)
+    })
+    const clearing = vi.spyOn(store, 'clear').mockImplementationOnce(async key => {
+      if (phase === 'clear') await gate
+      await clear(key)
+    }).mockRejectedValueOnce(new Error('v1'))
+    a.add(ev('v1'))
+    if (phase === 'remove') void a.flush()
+    await vi.advanceTimersByTimeAsync(0)
+    void a.clearAll()
+    await vi.advanceTimersByTimeAsync(0)
+    void b.clearAll()
+    const other = setup({ store, appKey: 's1' }).queue
+    other.add(ev('s1'))
+    await vi.advanceTimersByTimeAsync(11)
+    expect(await store.load('s1')).toEqual([ev('s1')])
+    expect(clearing).toHaveBeenCalledTimes(phase === 'clear' ? 1 : 0)
+    expect(kv.getItem(clearKey)).toBeTruthy()
+    resume()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(clearing).toHaveBeenCalledTimes(2)
+    expect(kv.getItem(clearKey)).toBeTruthy()
+    const next = setup(opts)
+    await next.queue.start()
+    expect(clearing).toHaveBeenCalledTimes(3)
+    expect(kv.getItem(clearKey)).toBeNull()
+    expect(await store.load('v1')).toEqual([])
+    expect(next.sent).toHaveLength(0)
+    for (const q of [a, b, other, next.queue]) q.destroy()
+  })
+
+  it('共用存储的新实例在清理进行中启动，只等待已有清理，不覆盖墓碑或新授权事件', async () => {
+    const store = new MemoryQueueStore()
+    const kv = new MemoryKeyValueStore()
+    const clearKey = 'mst:v1:pending'
+    const opts = { store, kv, clearKey, appKey: 'v1', storageTimeoutMs: 10 }
+    let resume!: () => void
+    const clear = vi.spyOn(store, 'clear').mockImplementationOnce(() => new Promise<void>(r => { resume = r }))
+    const a = setup(opts).queue
+    const b = setup(opts).queue
+    void a.clearAll()
+    const token = kv.getItem(clearKey)
+    a.add(ev('v1'))
+    const restart = b.start()
+    await vi.advanceTimersByTimeAsync(11)
+    await restart
+    expect(kv.getItem(clearKey)).toBe(token)
+    expect(clear).toHaveBeenCalledOnce()
+    b.add(ev('s1'))
+    resume()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await store.load('v1')).toEqual([ev('v1'), ev('s1')])
+    expect(kv.getItem(clearKey)).toBeNull()
+    a.destroy()
+    b.destroy()
+  })
+
+  it.each(['keep', 'ack', 'revoke'])('首次 clear 超时未结束，再授权后的事件按 %s 处理', async mode => {
+    const store = new MemoryQueueStore()
+    const clear = store.clear.bind(store)
+    let resume!: () => void
+    vi.spyOn(store, 'clear').mockImplementationOnce(async key => {
+      await new Promise<void>(r => { resume = r })
+      await clear(key)
+    })
+    const put = vi.spyOn(store, 'put')
+    const { queue } = setup({ store, storageTimeoutMs: 10, capacity: 2, batchSize: 10 })
+    const first = queue.clearAll()
+    await vi.advanceTimersByTimeAsync(11)
+    await first
+    const second = queue.clearAll()
+    const start = queue.start()
+    await vi.advanceTimersByTimeAsync(11)
+    await Promise.all([second, start])
+    queue.add(ev('tok-a'))
+    queue.add(ev('v1'))
+    queue.add(ev('s1'))
+    expect(queue.size).toBe(2)
+    if (mode === 'ack') expect(await queue.flush()).toBe(true)
+    if (mode === 'revoke') void queue.clearAll()
+    expect(put).not.toHaveBeenCalled()
+    resume()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await store.load('app')).toEqual(mode === 'keep' ? [ev('v1'), ev('s1')] : [])
+    expect(put).toHaveBeenCalledTimes(mode === 'keep' ? 1 : 0)
+    queue.destroy()
+  })
+
+  it('入队前拒绝过期项，不误删同 ID 的持久记录', async () => {
+    const onDrop = vi.fn()
+    const { queue, store, clock } = setup({ maxAge: 1, onDrop })
+    const saved = ev('s1', clock.now())
+    await store.put('app', [saved])
+    const put = vi.spyOn(store, 'put')
+    const remove = vi.spyOn(store, 'remove')
+    expect(queue.add(ev('s1', clock.now() - 2))).toBe(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queue.size).toBe(0)
+    expect(onDrop).not.toHaveBeenCalled()
+    expect(put).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+    expect(await store.load('app')).toEqual([saved])
+    queue.destroy()
+  })
+
+  it('入队前拒绝过期项和立即淘汰项，恰好到期仍可接收', async () => {
+    const { queue, store, clock } = setup({ maxAge: 1 })
+    const put = vi.spyOn(store, 'put')
+    const full = setup({ store, capacity: 0 }).queue
+    expect(queue.add(ev('s1', clock.now() - 2))).toBe(false)
+    expect(full.add(ev('tok-a'))).toBe(false)
+    expect(queue.add(ev('v1', clock.now() - 1))).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(put).toHaveBeenCalledOnce()
+    expect(await store.load('app')).toEqual([ev('v1', clock.now() - 1)])
+    queue.destroy()
+    full.destroy()
+  })
+
+  it.each([1, 2])('零接收后首个重试立即遵守 batchMax=%i', async batchMax => {
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValueOnce({ ok: true, received: 0, batchMax })
+      .mockResolvedValue(true)
+    const { queue } = setup({ send, batchSize: 10 })
+    for (const id of ['v1','s1','tok-a']) queue.add(ev(id))
+    expect(await queue.flush()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(send.mock.calls.map(([b]) => b.length)).toEqual(batchMax === 1 ? [3, 1, 1, 1] : [3, 2, 1])
+    queue.destroy()
+  })
+
+  it.each([
+    [1, 1, false, false], [1, 2, false, false], [2, 2, false, false],
+    [2, 1, false, true], [1, 2, true, true]
+  ] as const)('400 收到 %i 条，上限 %i，超限=%s，立即处理=%s', async (count, batchMax, oversized, ok) => {
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValueOnce({ ok: false, status: 400, batchMax, oversized })
+      .mockResolvedValue(true)
+    const { queue, store } = setup({ send })
+    queue.add(ev('v1'))
+    if (count === 2) queue.add(ev('s1'))
+    expect(await queue.flush()).toBe(ok)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(await store.load('app')).toHaveLength(ok ? 0 : count)
+    expect(send.mock.calls.map(([b]) => b.length)).toEqual(ok && count === 2 ? [2, 1, 1] : [count])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(queue.size).toBe(0)
+    queue.destroy()
+  })
+
+  it('入队前隔离不可序列化的事件，并固定可发送的快照', async () => {
+    const onDrop = vi.fn()
+    const { queue, sent, store } = setup({ onDrop, capacity: 2 })
+    const put = vi.spyOn(store, 'put')
+    await queue.start()
+    const nested: Record<string, unknown> = { value: 'v1' }
+    queue.add({ ...ev('a'), props: { nested } })
+    nested.self = nested
+    queue.add({ ...ev('b'), props: { nested } })
+    queue.add({ ...ev('c'), props: { value: BigInt(1) } })
+    queue.add(ev('d'))
+    expect(await queue.flush()).toBe(true)
+    expect(put).toHaveBeenCalledTimes(2)
+    expect(onDrop.mock.calls).toEqual([[1, 'serialization'], [1, 'serialization']])
+    expect(sent[0].map((e) => e.event_id)).toEqual(['a', 'd'])
+    expect(sent[0][0].props).toEqual({ nested: { value: 'v1' } })
+    expect(queue.size).toBe(0)
+    queue.destroy()
+  })
+
+  it('多个坏值夹在正常事件中间，逐条记录原因且不进入退避', async () => {
+    const onDrop = vi.fn()
+    const { queue, sent, store } = setup({ onDrop })
+    await queue.start()
+    const cycle: Record<string, unknown> = {}
+    cycle.self = cycle
+    const bad = [
+      BigInt(1),
+      cycle,
+      { toJSON() { throw new Error('v1') } },
+      { get toJSON() { throw new Error('v2') } }
+    ]
+    queue.add(ev('a'))
+    for (const value of bad) {
+      expect(queue.add({ ...ev('bad'), props: { value } })).toBe(false)
+    }
+    queue.add(ev('b'))
+    expect(await queue.flush()).toBe(true)
+    expect(onDrop.mock.calls).toEqual(bad.map(() => [1, 'serialization']))
+    expect(sent.map((batch) => batch.map((e) => e.event_id))).toEqual([['a', 'b']])
+    expect(await store.load('app')).toEqual([])
+    expect(vi.getTimerCount()).toBe(1) // 仅周期冲刷
+    queue.destroy()
+  })
+
+  it('恢复时移除旧坏记录，继续发送前后有效事件', async () => {
+    const onDrop = vi.fn()
+    const { queue, sent, store } = setup({ onDrop })
+    await store.put('app', [ev('a'), { ...ev('b'), props: { n: BigInt(1) } }, ev('c')])
+    await queue.start()
+    expect(await queue.flush()).toBe(true)
+    expect(onDrop).toHaveBeenCalledWith(1, 'serialization')
+    expect(sent[0].map((e) => e.event_id)).toEqual(['a', 'c'])
+    expect(await store.load('app')).toEqual([])
+    queue.destroy()
   })
 
   it('达到批量阈值立即触发发送', async () => {
@@ -285,17 +528,18 @@ describe('EventQueue', () => {
       })
       const send = vi.fn<EventQueueOptions['send']>().mockResolvedValue(false)
       if (phase === 'remove') send.mockResolvedValueOnce(true)
-      const { queue } = setup({ store, capacity: 1, send })
+      const { queue, clock } = setup({ store, capacity: 1, send })
       await queue.start()
-      queue.add({ ...ev('same', phase === 'expired' ? 1 : undefined), event: 'old' })
+      queue.add({ ...ev('same'), event: 'old' })
       await vi.advanceTimersByTimeAsync(0)
+      if (phase === 'expired') clock.advance(86400001)
       if (phase === 'capacity' || phase === 'put') queue.add({ ...ev('queued'), event: 'stale' })
       const sending = phase === 'remove' || phase === 'expired' ? queue.flush() : null
       await vi.advanceTimersByTimeAsync(0)
       queue.destroy()
       const clearing = queue.clearAll()
       const restarting = queue.start()
-      const fresh = { ...ev('same'), event: 'new' }
+      const fresh = { ...ev('same', clock.now()), event: 'new' }
       queue.add(fresh)
       await vi.advanceTimersByTimeAsync(0)
       const expected = ['old']
@@ -437,6 +681,196 @@ describe('EventQueue', () => {
     queue.destroy()
   })
 
+  it.each([undefined, 20])(
+    '100 条仅确认前 50 条，上限 %s，尾部按原 ID 持久化补发',
+    async (batchMax) => {
+      const send = vi
+        .fn<EventQueueOptions['send']>()
+        .mockResolvedValueOnce({ ok: true, status: 200, received: 50, batchMax })
+        .mockResolvedValue(true)
+      const { queue, store } = setup({ capacity: 120, batchSize: 120, send })
+      await queue.start()
+      const events = Array.from({ length: 100 }, (_, i) => ev('e' + i))
+      for (const event of events) queue.add(event)
+      expect(await queue.flush()).toBe(false)
+      expect(queue.size).toBe(50)
+      expect(await store.load('app')).toEqual(events.slice(50))
+      queue.add(ev('tail'))
+      await vi.advanceTimersByTimeAsync(999)
+      expect(send).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1)
+      const retry = send.mock.calls.slice(1).map(([batch]) => batch)
+      expect(retry.flat()).toEqual([...events.slice(50), ev('tail')])
+      expect(retry.map((b) => b.length)).toEqual(batchMax ? [20, 20, 11] : [50, 1])
+      expect(await store.load('app')).toEqual([])
+      queue.destroy()
+    }
+  )
+
+  it.each<[Partial<SendResult>, string[]]>([
+    [{ received: 1, acceptedIds: ['c'], rejectedIds: ['a'] }, ['b', 'd']],
+    [{ received: 1, rejectedIds: ['c'] }, ['b', 'd']],
+    [{ received: 2, rejectedIds: [] }, ['c', 'd']],
+    [{ rejectedIds: ['b'] }, ['a', 'c', 'd']],
+    [{ received: 0 }, ['a', 'b', 'c', 'd']],
+    [{ received: 5 }, ['a', 'b', 'c', 'd']],
+    [{ received: -1 }, ['a', 'b', 'c', 'd']],
+    [{ received: 1.5 }, ['a', 'b', 'c', 'd']],
+    [{ received: 1, acceptedIds: ['a', 'b'] }, ['a', 'b', 'c', 'd']],
+    [{ rejectedIds: ['x'] }, ['a', 'b', 'c', 'd']],
+    [{ acceptedIds: ['a'], rejectedIds: ['a'] }, ['a', 'b', 'c', 'd']],
+    [{ batchMax: 2 }, ['a', 'b', 'c', 'd']]
+  ])('回执 %j 只移除明确确认的 ID，畸形回执保留整批', async (ack, ids) => {
+    const send = vi
+      .fn<EventQueueOptions['send']>()
+      .mockResolvedValueOnce({ ok: true, ...ack })
+      .mockResolvedValue(true)
+    const { queue, store } = setup({ send, batchSize: 10 })
+    await queue.start()
+    for (const id of ['a', 'b', 'c', 'd']) queue.add(ev(id))
+    expect(await queue.flush()).toBe(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queue.size).toBe(ids.length)
+    expect(await store.load('app')).toEqual(ids.map((id) => ev(id)))
+    expect(vi.getTimerCount()).toBe(2)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(queue.size).toBe(0)
+    queue.destroy()
+  })
+
+  describe('Collect 部分回执矩阵', () => {
+    const ids = ['a', 'b', 'c', 'd']
+    type Case = [ack: Partial<SendResult>, pending: string[]]
+    const valid: Case[] = []
+    // 每个 ID 独立取「待重试、已接收、永久拒收」，以分配结果为预期，反向构造回执。
+    for (let mask = 0; mask < 3 ** ids.length; mask++) {
+      const group = (state: number) => ids.filter((_, i) => Math.floor(mask / 3 ** i) % 3 === state)
+      const pending = group(0)
+      const accepted = group(1)
+      const rejected = group(2)
+      const prefix = accepted.every((id, i) => id === ids[i])
+      // 无计数时乱序传 ID。仅有拒收时可以省略 acceptedIds，空数组则明确表示零接收。
+      valid.push([{
+        ...(!accepted.length && rejected.length ? {} : { acceptedIds: [...accepted].reverse() }),
+        rejectedIds: rejected
+      }, pending])
+      // 仅连续前缀可以省略 acceptedIds，其他情况计数不能代替明确的 ID。
+      valid.push([{
+        received: accepted.length,
+        ...(prefix ? {} : { acceptedIds: accepted }),
+        ...(rejected.length ? { rejectedIds: [...rejected].reverse() } : {})
+      }, pending])
+    }
+    const malformed: Partial<SendResult>[] = [
+      { received: -1 },
+      { received: 5 },
+      { received: 1.5 },
+      { received: 1, acceptedIds: ['a', 'b'] },
+      { acceptedIds: ['a', 'b'], rejectedIds: ['b'] },
+      { acceptedIds: ['a', 'a'] },
+      { received: 1, rejectedIds: ['b', 'b'] },
+      { acceptedIds: ['a', 'x'] },
+      { received: 2, rejectedIds: ['x'] },
+      { received: 1, acceptedIds: 'a' as unknown as string[] }
+    ]
+
+    async function check(ack: Partial<SendResult>, pending: string[]) {
+      const batches: string[][] = []
+      const { queue, store } = setup({
+        batchSize: 10,
+        send: async events => {
+          batches.push(events.map(e => e.event_id))
+          return batches.length === 1 ? { ok: true, ...ack } : true
+        }
+      })
+      try {
+        await queue.start()
+        for (const id of ids) queue.add(ev(id))
+        expect(await queue.flush()).toBe(!pending.length)
+        await vi.advanceTimersByTimeAsync(999)
+        expect(batches).toEqual([ids])
+        expect(queue.size).toBe(pending.length)
+        expect(await store.load('app')).toEqual(pending.map(id => ev(id)))
+        await vi.advanceTimersByTimeAsync(1)
+        expect(batches.slice(1).flat()).toEqual(pending)
+        expect(queue.size).toBe(0)
+        expect(await store.load('app')).toEqual([])
+      } finally {
+        queue.destroy()
+      }
+    }
+
+    it.each(valid)('有效回执 %# %j', check)
+    it.each(malformed)('畸形回执 %# %j 保留整批', ack => check(ack, ids))
+  })
+
+  it.each([400, 413])('HTTP %i 立即按更小的提示拆批，保留原顺序', async (status) => {
+    const send = vi
+      .fn<EventQueueOptions['send']>()
+      .mockResolvedValueOnce({ ok: false, status, batchMax: 2 })
+      .mockResolvedValue(true)
+    const { queue, store } = setup({ send, batchSize: 10 })
+    await queue.start()
+    const events = [ev('a'), ev('b'), ev('c')]
+    events.forEach((event) => queue.add(event))
+    expect(await queue.flush()).toBe(true)
+    expect(send.mock.calls.map(([b]) => b)).toEqual([events, events.slice(0, 2), events.slice(2)])
+    expect(await store.load('app')).toEqual([])
+    queue.destroy()
+  })
+
+  it.each([400, 429, 503, 0, -1])('状态 %i 或网络异常保留整批、共享退避', async (status) => {
+    const send = vi
+      .fn<EventQueueOptions['send']>()
+      .mockImplementationOnce(() => {
+        if (status < 0) throw new Error('offline')
+        if (!status) return Promise.reject(new Error('offline'))
+        return Promise.resolve({ ok: false, status })
+      })
+      .mockResolvedValue(true)
+    const { queue, store } = setup({ send, batchSize: 2, flushInterval: 100 })
+    await queue.start()
+    queue.add(ev('a'))
+    const task = queue.flush()
+    expect(queue.flush()).toBe(task)
+    expect(await task).toBe(false)
+    queue.add(ev('b'))
+    await vi.advanceTimersByTimeAsync(999)
+    expect(send).toHaveBeenCalledOnce()
+    expect(await store.load('app')).toEqual([ev('a'), ev('b')])
+    expect(vi.getTimerCount()).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(queue.size).toBe(0)
+    queue.destroy()
+  })
+
+  it('连续 hidden 和 pagehide 共用一次卸载冲刷，旧请求失败也不重复退避', async () => {
+    let finish!: (ok: boolean) => void
+    const send = vi
+      .fn<EventQueueOptions['send']>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      .mockResolvedValue({ ok: true, unconfirmed: true })
+    const { queue, store } = setup({ send, maxBatchSize: 1 })
+    await queue.start()
+    queue.add(ev('a'))
+    queue.add(ev('b'))
+    const first = queue.flush()
+    await Promise.all([queue.flushBeacon(), queue.flushBeacon()])
+    finish(false)
+    await first
+    await vi.advanceTimersByTimeAsync(0)
+    expect(send.mock.calls.map(([b]) => b[0].event_id)).toEqual(['a', 'a', 'b'])
+    expect(vi.getTimerCount()).toBe(1)
+    expect(await store.load('app')).toEqual([ev('a'), ev('b')])
+    queue.destroy()
+  })
+
   it('HTTP 503 保留指数退避重试', async () => {
     const send = vi
       .fn<EventQueueOptions['send']>()
@@ -451,6 +885,46 @@ describe('EventQueue', () => {
     expect(send).toHaveBeenCalledTimes(2)
     expect(queue.size).toBe(0)
     expect(await store.load('app')).toEqual([])
+    queue.destroy()
+  })
+
+  it('明确过大的单条 400 隔离后继续发送，普通 400 仍退避', async () => {
+    const send = vi.fn<EventQueueOptions['send']>(async (events) =>
+      events.some((e) => e.event_id === 'v1') ? { ok: false, status: 400, oversized: true } : true)
+    const { queue, store } = setup({ send, batchSize: 10 })
+    await queue.start()
+    for (const id of ['v1', 's1', 'tok-a', 'app-1']) queue.add(ev(id))
+    expect(await queue.flush()).toBe(true)
+    expect(send.mock.calls.map(([b]) => b.length)).toEqual([4, 2, 1, 3])
+    expect(await store.load('app')).toHaveLength(0)
+    expect(queue.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(1)
+    queue.destroy()
+  })
+
+  it.each([0, -1, NaN, Infinity, 0.5])('无效上限 %s 不产生空批次或死循环', async (maxBatchSize) => {
+    const { queue, sent } = setup({ maxBatchSize })
+    await queue.start()
+    queue.add(ev('a'))
+    queue.add(ev('b'))
+    expect(await queue.flush()).toBe(true)
+    expect(sent).toEqual([[ev('a')], [ev('b')]])
+    queue.destroy()
+  })
+
+  it('普通发送期间同步重入 flush 不再发同批，回执只处理一次', async () => {
+    const send = vi
+      .fn<EventQueueOptions['send']>()
+      .mockImplementationOnce(async () => {
+        void queue.flush()
+        return true
+      })
+      .mockResolvedValue(true)
+    const { queue } = setup({ send })
+    await queue.start()
+    queue.add(ev('a'))
+    expect(await queue.flush()).toBe(true)
+    expect(send).toHaveBeenCalledOnce()
     queue.destroy()
   })
 
@@ -484,6 +958,29 @@ describe('EventQueue', () => {
     queue.destroy()
   })
 
+  it.each(['load', 'send'] as const)('销毁释放等待未决 %s 的调用方，新一代可独立发送', async (phase) => {
+    const never = new Promise<never>(() => {})
+    const store = new MemoryQueueStore()
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValue(true)
+    if (phase === 'load') vi.spyOn(store, 'load').mockReturnValueOnce(never)
+    else send.mockReturnValueOnce(never)
+    const { queue } = setup({ store, send })
+    const start = queue.start()
+    if (phase === 'send') await start
+    queue.add(ev('a'))
+    const waiting = queue.flush()
+    queue.destroy()
+    await start
+    expect(await waiting).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    await queue.clearAll()
+    await queue.start()
+    queue.add(ev('b'))
+    expect(await queue.flush()).toBe(true)
+    expect(send.mock.calls.at(-1)![0]).toEqual([ev('b')])
+    queue.destroy()
+  })
+
   it('恢复与内存事件按 event_id 去重', async () => {
     const store = new MemoryQueueStore()
     await store.put('app', [ev('dup'), ev('other')])
@@ -495,6 +992,137 @@ describe('EventQueue', () => {
     const ids = sent.flat().map((e) => e.event_id)
     expect(ids.filter((id) => id === 'dup')).toHaveLength(1)
     expect(ids).toContain('other')
+    queue.destroy()
+  })
+
+  it.each([0, -1, Infinity, NaN])('持续零接收与异常退避 %s 也不忙循环，超龄后停止', async (retryBaseDelay) => {
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValue({ ok: true, received: 0 })
+    const { queue, clock, store } = setup({ send, retryBaseDelay, retryMaxDelay: Infinity, maxAge: 5 })
+    await queue.start()
+    queue.add(ev('a'))
+    expect(await queue.flush()).toBe(false)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(send).toHaveBeenCalledOnce()
+    expect(await store.load('app')).toEqual([ev('a')])
+    clock.advance(6)
+    await vi.advanceTimersByTimeAsync(1001)
+    expect(queue.size).toBe(0)
+    expect(await store.load('app')).toEqual([])
+    expect(vi.getTimerCount()).toBe(1)
+    queue.destroy()
+  })
+
+  it('旧记录先按时间稳定排序再裁剪，不依赖事件 ID', async () => {
+    const store = new MemoryQueueStore()
+    const now = new FakeClock().now()
+    vi.spyOn(store, 'load').mockResolvedValueOnce([ev('s1', now), ev('v1', now - 1), ev('app-1', now)])
+    const { queue, sent } = setup({ capacity: 2, store })
+    await queue.start()
+    await queue.flush()
+    expect(sent.flat().map(e => e.event_id)).toEqual(['s1', 'app-1'])
+    queue.destroy()
+  })
+
+  it('部分确认后缩窗，完整确认后逐次加一，最终恢复配置上限', async () => {
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValueOnce({ok:true, received:1}).mockResolvedValue(true)
+    const { queue } = setup({ send, capacity: 20, maxBatchSize: 4, batchSize: 20 })
+    await queue.start()
+    for (let i = 0; i < 11; i++) queue.add(ev(String(i)))
+    expect(await queue.flush()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(send.mock.calls.map(([batch]) => batch.length)).toEqual([4,1,2,3,4])
+    queue.destroy()
+  })
+
+  it('UTF-8 预算允许尾部事件绕过过大的单条，恢复时以原 ID 发送', async () => {
+    const small = ev('s1')
+    const large = { ...ev('v1'), props: { s1: '界'.repeat(80) } }
+    const budget = { remaining: new TextEncoder().encode(JSON.stringify([small])).length }
+    const send = vi.fn<EventQueueOptions['send']>(async (_, opts) => opts.preferBeacon ? { ok:true, unconfirmed:true } : true)
+    const { queue } = setup({ send, unloadBudget: budget })
+    await queue.start()
+    queue.add(large)
+    queue.add(small)
+    expect(await queue.flushBeacon()).toBe(false)
+    expect(budget.remaining).toBe(0)
+    expect(send.mock.calls[0][0]).toEqual([small])
+    expect(await queue.recover()).toBe(true)
+    expect(send.mock.calls[1][0]).toEqual([large, small])
+    expect(budget.remaining).toBe(65536)
+    queue.destroy()
+  })
+
+  it('未确认副本纳入容量，过期后即使页面重新可见也不补发', async () => {
+    const send = vi.fn<EventQueueOptions['send']>().mockResolvedValue({ ok: true, unconfirmed: true })
+    const { queue, store, clock } = setup({ send, capacity: 2, maxAge: 20 })
+    await queue.start()
+    queue.add(ev('v1'))
+    queue.add(ev('s1'))
+    await queue.flushBeacon()
+    queue.add(ev('app-1'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await store.load('app')).map(e => e.event_id)).toEqual(['s1','app-1'])
+    clock.advance(21)
+    await queue.recover()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await store.load('app')).toEqual([])
+    expect(send).toHaveBeenCalledOnce()
+    queue.destroy()
+  })
+
+  it.each(['load','put','remove','clear'] as const)('存储 %s 未决不阻断内存冲刷', async (phase) => {
+    const store = new MemoryQueueStore()
+    vi.spyOn(store, phase).mockReturnValueOnce(new Promise<never>(() => {}))
+    const { queue, sent } = setup({ store, storageTimeoutMs: 20 })
+    if (phase === 'clear') void queue.clearAll()
+    void queue.start()
+    queue.add(ev('v1'))
+    const flush = queue.flush()
+    await vi.advanceTimersByTimeAsync(25)
+    expect(await flush).toBe(true)
+    expect(sent.flat()).toEqual([ev('v1')])
+    queue.destroy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('超时写入在撤回后才完成，必须排在清理之前', async () => {
+    const store = new MemoryQueueStore()
+    const put = store.put.bind(store)
+    let release!: () => void
+    vi.spyOn(store, 'put').mockImplementationOnce(async (key, events) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      await put(key, events)
+    })
+    const { queue } = setup({ store, storageTimeoutMs: 20 })
+    await queue.start()
+    queue.add(ev('v1'))
+    await vi.advanceTimersByTimeAsync(21)
+    const clearing = queue.clearAll()
+    await vi.advanceTimersByTimeAsync(1)
+    release()
+    await clearing
+    expect(await store.load('app')).toEqual([])
+    queue.destroy()
+  })
+
+  it('过大时连续减半，完整确认后加一至硬上限，普通 400 保留单条重试', async () => {
+    const send = vi.fn<EventQueueOptions['send']>()
+      .mockResolvedValueOnce({ok:false, status:413})
+      .mockResolvedValueOnce({ok:false, status:400, oversized:true})
+      .mockResolvedValue(true)
+    const { queue, store } = setup({ capacity: 20, maxBatchSize: 4, batchSize: 20, send })
+    await queue.start()
+    for (let i = 0; i < 10; i++) queue.add(ev(String(i)))
+    expect(await queue.flush()).toBe(true)
+    expect(send.mock.calls.map(([batch]) => batch.length)).toEqual([4, 2, 1, 2, 3, 4])
+    send.mockResolvedValueOnce({ok:false, status:400})
+    queue.add(ev('s1'))
+    expect(await queue.flush()).toBe(false)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(await store.load('app')).toEqual([ev('s1')])
+    expect(send).toHaveBeenCalledTimes(7)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await store.load('app')).toHaveLength(0)
     queue.destroy()
   })
 })

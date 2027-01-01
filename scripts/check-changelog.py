@@ -9,6 +9,8 @@
 import subprocess, sys
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+if len(sys.argv) < 2:
+    sys.exit("usage: check-changelog.py <base_sha> [file]")
 base = sys.argv[1]
 f = sys.argv[2] if len(sys.argv) > 2 else "CHANGELOG.md"
 if set(base) == {"0"}:  # 本地兜底；CI 遇到非单提交根提交的全 0 已先判红

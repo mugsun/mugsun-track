@@ -3,6 +3,18 @@ import type { TrackClient } from './core/client'
 /** 事件自定义属性 */
 export type Props = Record<string, unknown>
 
+/** 跨异步边界比较，读取不会创建或续期会话。 */
+export interface TrackContext {
+  lifecycleGen: number
+  identityGen: number
+  sessionId: string | null
+}
+
+/** 同一页面各卸载发送通道共用，按实际序列化的 UTF-8 字节扣减。 */
+export interface UnloadBudget {
+  remaining: number
+}
+
 /** 线上协议单条事件 */
 export interface TrackEvent {
   event_id: string
@@ -71,6 +83,9 @@ export interface KeyValueStore {
 
 /** 队列持久化抽象。写操作必须在实际完成或失败后才结束 Promise，队列据此串行清理。 */
 export interface QueueStore {
+  /** 已按持久化顺序返回；其余实现按事件时间稳定排序。 */
+  readonly ordered?: boolean
+  markUnconfirmed?(appKey: string, eventIds: string[]): Promise<void>
   load(appKey: string): Promise<TrackEvent[]>
   put(appKey: string, events: TrackEvent[]): Promise<void>
   remove(appKey: string, eventIds: string[]): Promise<void>
@@ -131,6 +146,12 @@ export interface TrackOptions {
   batchSize?: number
   /** 定时触发间隔 ms，默认 5000 */
   flushInterval?: number
+  /** 单次采集请求超时（含回执读取和 XHR 降级），单位 ms，默认 10000 */
+  requestTimeout?: number
+  /** 异步 beforeSend 最长等待时间，默认 5000ms。超时一律丢弃。 */
+  beforeSendTimeoutMs?: number
+  /** 单实例最多同时处理的异步钩子，默认 200。 */
+  maxPendingBeforeSend?: number
   /** 单次请求最大事件数，默认 100 */
   maxBatchSize?: number
   /** 队列容量上限（超出丢最旧），默认 500 */
@@ -192,12 +213,13 @@ export interface TrackOptions {
   headers?: Record<string, string> | (() => Record<string, string>)
   debug?: boolean
   /**
-   * 发送前钩子：每个业务事件入队前调用；返回 null/false 丢弃该事件。
+   * 发送前钩子：每个业务事件入队前调用，支持 Promise；返回 null/false 丢弃该事件。
+   * 异步时 track 同步返回候选 ID，flush 等待当前钩子，卸载只冲刷已入队事件。
    * 返回对象时只取其 props 合并回事件（event_id/distinct_id/ts 等身份字段不可改），非对象返回值视为不改。
    * 钩子抛错时默认丢弃该事件（fail-closed，避免脱敏钩子出错时把未脱敏的原事件发出），见 beforeSendOnError。
    * 会话事件（$session_start/$session_end）、会话回放块与接口响应体上传不经过此钩子（请用 mask 系列选项）
    */
-  beforeSend?: (event: TrackEvent) => TrackEvent | null | false | undefined
+  beforeSend?: (event: TrackEvent) => BeforeSendResult | Promise<BeforeSendResult>
   /**
    * 忽略的错误（error 插件 window error / unhandledrejection 与 Vue errorHandler 生效）：
    * 字符串按 message 子串匹配、RegExp 按 message 测试；或谓词 (error, message) => true 表示忽略
@@ -212,6 +234,7 @@ export interface TrackOptions {
   skipHandledErrors?: boolean
 }
 
+export type BeforeSendResult = TrackEvent | null | false | undefined
 export type IgnoreErrors = Array<string | RegExp> | ((error: unknown, message: string) => boolean)
 
 export type ResolvedTrackOptions = Required<
@@ -223,6 +246,7 @@ export type ResolvedTrackOptions = Required<
     | 'enabled'
     | 'batchSize'
     | 'flushInterval'
+    | 'requestTimeout'
     | 'maxBatchSize'
     | 'queueCapacity'
     | 'queueMaxAge'
@@ -239,7 +263,7 @@ export type ResolvedTrackOptions = Required<
     | 'debug'
   >
 > &
-  Pick<TrackOptions, 'release' | 'headers' | 'beforeSend' | 'ignoreErrors'> & {
+  Pick<TrackOptions, 'beforeSendTimeoutMs' | 'maxPendingBeforeSend' | 'release' | 'headers' | 'beforeSend' | 'ignoreErrors'> & {
     skipHandledErrors: boolean
     beforeSendOnError: 'drop' | 'keep'
     maskSelectors: string[]

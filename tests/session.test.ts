@@ -68,3 +68,15 @@ describe('会话管理（30min 滑动）', () => {
     expect(b.session.id).not.toBe(a.session.id)
   })
 })
+
+it('跨标签页时钟回退不倒退最后活动时间，写入后复核会话归属', () => {
+  const kv = new MemoryKeyValueStore()
+  const a = new SessionManager(kv, 's1', 10)
+  const b = new SessionManager(kv, 's1', 10)
+  a.touch(100)
+  expect(b.touch(95).session.lastActivity).toBe(100)
+  const winner = { id: 's1', startAt: 120, lastActivity: 120 }
+  const set = kv.setItem.bind(kv)
+  kv.setItem = () => set('s1', JSON.stringify(winner))
+  expect(a.touch(120)).toEqual({ session: winner, expired: null, isNew: false })
+})

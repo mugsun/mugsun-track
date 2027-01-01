@@ -1,4 +1,4 @@
-import { normalizeKey, SENSITIVE_KEYS } from '../../core/utils'
+import { attempt, byteLength, normalizeKey, SENSITIVE_KEYS } from '../../core/utils'
 
 /** POST {endpoint}/track/api-body 单条协议体（与后端约定） */
 export interface ApiBodyPayload {
@@ -17,7 +17,7 @@ export type ApiBodySendOutcome = 'ok' | 'retry' | 'drop'
 export interface ApiBodyUploaderOptions {
   appKey: string
   /** 发送实现（独立通道，不占事件队列） */
-  send: (payload: ApiBodyPayload) => Promise<ApiBodySendOutcome>
+  send: (payload: ApiBodyPayload, canSend?: () => boolean) => Promise<ApiBodySendOutcome>
   /** CompressionStream 包装；缺省或失败降级明文（gzip:false 标记） */
   gzip?: (body: string) => Promise<ArrayBuffer>
   /** 个人信息字段脱敏（apiBodyMaskEnabled）：默认 false；凭证类键不论此开关始终脱敏 */
@@ -31,9 +31,16 @@ export interface ApiBodyUploaderOptions {
   log?: (...args: unknown[]) => void
 }
 
+// 读体、等待事件回执、编码、发送、退避共用同一个上限，排队时只保存脱敏后的文本。
+const MAX_PENDING_ITEMS = 64
+export const MAX_PENDING_BYTES = 8 * 1024 * 1024
+
 interface OutboxBody {
-  payload: ApiBodyPayload
-  /** 已安排的重试次数 */
+  eventId: string
+  body: string
+  bytes: number
+  canSend: () => boolean
+  payload?: ApiBodyPayload
   attempts: number
 }
 
@@ -182,7 +189,8 @@ export class ApiBodyUploader {
 
   private outbox: OutboxBody[] = []
   private pumping = false
-  private encodeChain: Promise<void> = Promise.resolve()
+  private pendingBytes = 0
+  private reading = 0
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
 
@@ -199,110 +207,97 @@ export class ApiBodyUploader {
     }
   }
 
-  /**
-   * 读体完成后的入口：脱敏 → gzip + base64 编码（串行入链）→ 待发队列 → 发送泵。
-   * parsed 为插件侧已解析的 JSON 值（JSON.parse 不会返回 undefined）；不传则这里解析 raw。
-   */
-  push(raw: string, eventId: string, parsed?: unknown): void {
-    if (this.stopped) return
-    this.encodeChain = this.encodeChain
-      .then(() => this.encodeBody(raw, eventId, parsed))
-      .then((payload) => {
-        if (this.stopped || payload === null) return
-        this.outbox.push({ payload, attempts: 0 })
-        this.pump()
-      })
-      .catch((err) => this.log('api-body 编码失败', err))
+  /** 在 clone 之前预留读体空间。等待异步回执的响应也受限，避免只限制已编码的队列。 */
+  reserve(bytes: number): (() => void) | undefined {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || this.stopped ||
+        this.reading + this.outbox.length >= MAX_PENDING_ITEMS ||
+        this.pendingBytes + bytes > MAX_PENDING_BYTES) return
+    this.reading++
+    this.pendingBytes += bytes
+    return () => {
+      if (!bytes) return
+      this.reading--
+      this.pendingBytes -= bytes
+      bytes = 0
+    }
+  }
+
+  /** 只在事件实际入队后调用。parsed 存在时直接脱敏，避免二次解析。 */
+  push(raw: string, eventId: string, parsed?: unknown, current: () => boolean = () => true): void {
+    const canSend = () => !this.stopped && attempt(current) === true
+    if (!canSend() || this.reading + this.outbox.length >= MAX_PENDING_ITEMS ||
+        this.pendingBytes + byteLength(raw) > MAX_PENDING_BYTES) return
+    const body = attempt(() => parsed === undefined
+      ? maskJsonBody(raw, this.opts.maskEnabled)
+      : maskParsedBody(parsed, this.opts.maskEnabled))
+    if (!body) return
+    const bytes = byteLength(body)
+    if (this.pendingBytes + bytes > MAX_PENDING_BYTES) return
+    this.pendingBytes += bytes
+    this.outbox.push({ body, eventId, bytes, canSend, attempts: 0 })
+    void this.pump().catch(() => {})
   }
 
   destroy(): void {
     this.stopped = true
-    if (this.retryTimer) clearTimeout(this.retryTimer)
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
     this.retryTimer = null
+    for (const item of this.outbox) this.pendingBytes -= item.bytes
     this.outbox = []
   }
 
-  // ---------------------------------------------------------------- internal
-
-  private log(...args: unknown[]): void {
-    this.opts.log?.(...args)
+  private async encode(item: OutboxBody): Promise<void> {
+    let compressed: ArrayBuffer | undefined
+    try {
+      compressed = await this.opts.gzip?.(item.body)
+    } catch {
+      // gzip 失败降级明文标记
+    }
+    if (!item.canSend()) return
+    const bytes = 4 * Math.ceil((compressed?.byteLength ?? item.bytes) / 3)
+    if (this.pendingBytes - item.bytes + bytes > MAX_PENDING_BYTES) return
+    item.payload = {
+      app_key: this.opts.appKey,
+      event_id: item.eventId,
+      gzip: !!compressed,
+      payload: compressed ? base64FromBytes(new Uint8Array(compressed)) : base64FromString(item.body)
+    }
+    this.pendingBytes += bytes - item.bytes
+    item.bytes = bytes
+    item.body = ''
   }
 
-  private async encodeBody(
-    raw: string,
-    eventId: string,
-    parsed?: unknown
-  ): Promise<ApiBodyPayload | null> {
-    // 凭证类键始终脱敏；个人信息类键由 maskEnabled（apiBodyMaskEnabled）控制。
-    // 解析失败不上传（插件侧已标 body_skipped=unparsable，这里是兜底）
-    const body =
-      parsed === undefined
-        ? maskJsonBody(raw, this.opts.maskEnabled)
-        : maskParsedBody(parsed, this.opts.maskEnabled)
-    if (body === null) {
-      this.log(`api-body event_id=${eventId} 不是合法 JSON，丢弃`)
-      return null
-    }
-    let gzip = false
-    let encoded: string
-    if (this.opts.gzip) {
-      try {
-        encoded = base64FromBytes(new Uint8Array(await this.opts.gzip(body)))
-        gzip = true
-      } catch {
-        // gzip 失败降级明文标记
-        encoded = base64FromString(body)
-      }
-    } else {
-      encoded = base64FromString(body)
-    }
-    return { app_key: this.opts.appKey, event_id: eventId, gzip, payload: encoded }
-  }
-
-  /** 串行发送泵：逐条发送，retry 按指数退避重试，重试耗尽/4xx 丢弃后继续下一条 */
-  private pump(): void {
-    if (this.pumping || this.stopped || this.retryTimer) return
-    const head = this.outbox[0]
-    if (!head) return
+  /** 只有队首拥有异步任务，重试复用编码结果。所有路径在出队前都计入限额。 */
+  private async pump(): Promise<void> {
+    if (this.pumping || this.stopped || this.retryTimer !== null) return
     this.pumping = true
-    this.opts
-      .send(head.payload)
-      .then((outcome) => {
-        this.pumping = false
+    try {
+      while (this.outbox.length) {
+        const head = this.outbox[0]
+        let outcome: ApiBodySendOutcome = 'drop'
+        try {
+          if (!head.payload && head.canSend()) await this.encode(head)
+          if (head.payload && head.canSend()) {
+            outcome = await this.opts.send(head.payload, head.canSend)
+          }
+        } catch {
+          if (head.payload) outcome = 'retry'
+        }
         if (this.stopped) return
-        if (outcome === 'retry') {
-          this.scheduleRetry(head)
+        if (outcome === 'retry' && head.canSend() && head.attempts < this.opts.maxRetries) {
+          const delay = Math.min(this.opts.retryBaseDelay * 2 ** head.attempts++, this.opts.retryMaxDelay)
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null
+            void this.pump().catch(() => {})
+          }, delay)
           return
         }
-        if (outcome === 'drop') {
-          this.log(`api-body event_id=${head.payload.event_id} 服务端拒收（4xx），不重试直接丢弃`)
-        }
         this.outbox.shift()
-        this.pump()
-      })
-      .catch(() => {
-        this.pumping = false
-        if (!this.stopped) this.scheduleRetry(head)
-      })
-  }
-
-  private scheduleRetry(head: OutboxBody): void {
-    if (head.attempts >= this.opts.maxRetries) {
-      this.outbox.shift()
-      this.log(
-        `api-body event_id=${head.payload.event_id} 重试 ${this.opts.maxRetries} 次仍失败，丢弃`
-      )
-      this.pump()
-      return
+        this.pendingBytes -= head.bytes
+        if (outcome !== 'ok') attempt(() => this.opts.log?.('api-body 丢弃', head.eventId))
+      }
+    } finally {
+      this.pumping = false
     }
-    head.attempts++
-    const delay = Math.min(
-      this.opts.retryBaseDelay * 2 ** (head.attempts - 1),
-      this.opts.retryMaxDelay
-    )
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null
-      this.pump()
-    }, delay)
   }
 }

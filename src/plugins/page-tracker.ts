@@ -69,29 +69,27 @@ export class PageTracker {
   }
 }
 
-const trackers = new WeakMap<object, { tracker: PageTracker; wired: boolean }>()
+const trackers = new WeakMap<object, PageTracker>()
 
-/** 每个 client 共享一个 PageTracker，并挂一次 visibilitychange 停表/续表 */
+/** 同一次插件激活共享计时器，再授权时使用新的上下文。 */
 export function getPageTracker(ctx: PluginContext): PageTracker {
-  let entry = trackers.get(ctx.client)
-  if (!entry) {
-    const tracker = new PageTracker(
+  let tracker = trackers.get(ctx)
+  if (!tracker) {
+    tracker = new PageTracker(
       () => Date.now(),
       () => typeof document === 'undefined' || document.visibilityState === 'visible'
     )
-    entry = { tracker, wired: false }
-    trackers.set(ctx.client, entry)
+    trackers.set(ctx, tracker)
   }
-  if (!entry.wired && typeof document !== 'undefined') {
-    entry.wired = true
-    document.addEventListener(
-      'visibilitychange',
-      () => {
-        if (document.visibilityState === 'hidden') entry.tracker.pause()
-        else entry.tracker.resume()
-      },
-      { passive: true }
-    )
+  return tracker
+}
+
+/** pageview 启动计时，随它一起解除监听。 */
+export function watchVisibility(tracker: PageTracker): () => void {
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') tracker.pause()
+    else tracker.resume()
   }
-  return entry.tracker
+  document.addEventListener('visibilitychange', onVisibility, { passive: true })
+  return () => document.removeEventListener('visibilitychange', onVisibility)
 }

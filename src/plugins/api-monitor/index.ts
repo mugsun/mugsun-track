@@ -1,8 +1,9 @@
 import type { PluginContext, ResolvedTrackOptions, TrackPlugin } from '../../types'
 import { createBrowserTransportDeps } from '../../adapters'
 import { Transport } from '../../core/transport'
-import { byteLength, redactSensitiveUrl, truncate, uuid } from '../../core/utils'
-import { ApiBodyUploader, type ApiBodyPayload, type ApiBodySendOutcome } from './uploader'
+import { attempt, bounded, byteLength, redactSensitiveUrl, truncate, uuid } from '../../core/utils'
+import { subscribeRequests, type Result } from './hooks'
+import { ApiBodyUploader, MAX_PENDING_BYTES, type ApiBodyPayload, type ApiBodySendOutcome } from './uploader'
 
 export interface ApiMonitorPluginOptions {
   /** 测试注入：body 上传发送实现（默认内置独立 Transport 通道，不占事件队列） */
@@ -19,6 +20,7 @@ const SELF_PATH_SUFFIXES = [
   '/track/config',
   '/track/replay',
   '/track/api-body',
+  '/track/visual/draft',
   '/track/sourcemap',
   '/track/raw'
 ]
@@ -119,8 +121,38 @@ export function isCredentialPath(rawPathname: string): boolean {
 /** body 安全阀缺省 1MB（远端 apiBodyMaxBytes 可调） */
 const DEFAULT_BODY_MAX_BYTES = 1024 * 1024
 
+/** 只读取副本分支。tee 的 cancel 可能等到宿主读完才结束，不能等待它。 */
+function readBody(clone: Response, limit: number, timeout: number, stops: Set<() => void>) {
+  if (!clone.body) return bounded(() => clone.text(), timeout, stops)
+  const reader = clone.body.getReader()
+  let cancelled = false
+  const cancel = () => {
+    cancelled = true
+    attempt(() => reader.cancel().catch(() => {}))
+  }
+  return bounded(async () => {
+    const decoder = new TextDecoder()
+    let text = ''
+    let bytes = 0
+    try {
+      while (!cancelled) {
+        const { done, value } = await reader.read()
+        if (done) return text + decoder.decode()
+        bytes += value.byteLength
+        if (bytes > limit) {
+          cancel()
+          return bytes
+        }
+        text += decoder.decode(value, { stream: true })
+      }
+    } finally {
+      attempt(() => reader.releaseLock())
+    }
+  }, timeout, stops, cancel)
+}
+
 /** 默认发送：独立 Transport（不复用事件队列）；压缩在 payload 字段级完成，传输层不再二次 gzip */
-function createDefaultSend(options: ResolvedTrackOptions) {
+function createDefaultSend(options: ResolvedTrackOptions, teardowns: Set<() => void>) {
   const deps = createBrowserTransportDeps()
   delete deps.gzip
   const getHeaders = (): Record<string, string> => {
@@ -128,8 +160,11 @@ function createDefaultSend(options: ResolvedTrackOptions) {
     return typeof h === 'function' ? h() : (h ?? {})
   }
   const transport = new Transport(`${options.endpoint}/track/api-body`, deps, getHeaders)
-  return async (payload: ApiBodyPayload): Promise<ApiBodySendOutcome> => {
-    const res = await transport.sendDetailed(payload)
+  return async (payload: ApiBodyPayload, canSend?: () => boolean): Promise<ApiBodySendOutcome> => {
+    const res = await transport.sendDetailed(payload, {
+      canSend, teardowns, requestTimeout: options.requestTimeout
+    })
+    if (canSend && !canSend()) return 'drop'
     if (res.ok) return 'ok'
     // 4xx（appKey 校验/限流/超限等服务端拒收）重试无意义直接丢弃；网络失败（0）与 5xx 走退避重试
     return res.status >= 400 && res.status < 500 ? 'drop' : 'retry'
@@ -184,12 +219,15 @@ export function apiMonitorPlugin(pluginOpts: ApiMonitorPluginOptions = {}): Trac
       // 总开关：本地显式设置优先，否则远端缓存配置补齐；默认关（不包装 fetch/XHR）
       if (!options.apiMonitorEnabled) return
       const bodyEnabled = options.apiBodyEnabled ?? false
-      const maxBytes = options.apiBodyMaxBytes ?? DEFAULT_BODY_MAX_BYTES
+      // 单条配置不能放宽总上限，也不能因为配置较大就连小响应都无法预留。
+      const maxBytes = Math.min(options.apiBodyMaxBytes ?? DEFAULT_BODY_MAX_BYTES, MAX_PENDING_BYTES)
 
+      let tornDown = false
+      const requests = new Set<() => void>()
       const uploader = bodyEnabled
         ? new ApiBodyUploader({
             appKey: options.appKey,
-            send: pluginOpts.send ?? createDefaultSend(options),
+            send: pluginOpts.send ?? createDefaultSend(options, requests),
             gzip: pluginOpts.gzip === null ? undefined : (pluginOpts.gzip ?? createDefaultGzip()),
             maskEnabled: options.apiBodyMaskEnabled ?? false,
             maxRetries: pluginOpts.maxRetries,
@@ -242,203 +280,99 @@ export function apiMonitorPlugin(pluginOpts: ApiMonitorPluginOptions = {}): Trac
         body_skipped?: 'size' | 'credential' | 'unparsable'
       }
 
-      /** 事件元数据上报（进正常事件队列；page 关联 url_path/route_path 走 core 公共属性机制） */
-      const report = (props: EventProps): void => {
-        client.track('api_request', {
-          ...props,
-          success: props.status >= 200 && props.status < 400
-        })
-      }
-
-      /**
-       * 读体完成后的收尾：实际长度二次安全阀 → 预生成 event_id（body_ref 与上传同源）→
-       * 事件与 body 上传。track 返回 null（optOut/采样外）时 body 一并放弃（无事件可关联）
-       */
-      const reportWithBody = (
-        base: EventProps,
-        contentLength: number | null,
-        text: string | null
-      ): void => {
-        if (text === null) {
-          report({ ...base, response_size: contentLength ?? undefined })
-          return
+      const unsubscribe = subscribeRequests((rawUrl, method) => {
+        if (tornDown || !client.isEnabled()) return
+        const info = parseUrl(rawUrl)
+        if (isSelf(info)) return
+        const url = info?.href ?? truncate(redactSensitiveUrl(rawUrl), 1024)
+        const start = nowMs()
+        const snapshot = client.captureContext()
+        // 首个请求只在会话缺失时建会话；保留调用前的授权及身份代次，防止同步监听器重入。
+        if (snapshot.sessionId === null) {
+          const sid = client.getSessionId()
+          if (!sid) return
+          snapshot.sessionId = sid
         }
-        const size = contentLength ?? byteLength(text)
-        if (byteLength(text) > maxBytes) {
-          report({ ...base, response_size: size, body_skipped: 'size' })
-          return
-        }
-        const parsed = parseJson(text)
-        if (parsed === undefined) {
-          report({ ...base, response_size: size, body_skipped: 'unparsable' })
-          return
-        }
-        const eventId = uuid()
-        const tracked = client.track(
-          'api_request',
-          {
-            ...base,
-            response_size: size,
-            body_ref: eventId,
-            success: base.status >= 200 && base.status < 400
-          },
-          { eventId }
-        )
-        if (tracked) uploader?.push(text, tracked, parsed)
-      }
+        const current = () => !tornDown && client.isContextCurrent(snapshot)
+        if (!current()) return
 
-      const teardowns: Array<() => void> = []
+        return async (result: Result) => {
+          if (!current()) return
+          const response = 'response' in result ? result.response : undefined
+          const xhr = 'xhr' in result ? result.xhr : undefined
+          const status = response?.status ?? xhr?.status ?? 0
+          const base: EventProps = { url, method, status, duration_ms: Math.round(nowMs() - start) }
+          const props = { ...base, success: status >= 200 && status < 400 }
+          const report = async (extra?: Partial<EventProps>) => {
+            if (current()) client.track('api_request', { ...props, ...extra }, { context: snapshot })
+          }
+          if ('error' in result) {
+            const err = result.error
+            return report({ error_message: err instanceof Error ? err.message : String(err) })
+          }
+          if (xhr && status === 0) return report({ error_message: 'network error' })
+          if (!uploader || !info) return report()
 
-      // fetch 包装
-      if (typeof window.fetch === 'function') {
-        const origFetch = window.fetch
-        const callFetch = (input: RequestInfo | URL, init?: RequestInit) =>
-          origFetch.call(window, input, init)
-        window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-          const rawUrl =
-            typeof input === 'string' || input instanceof URL ? String(input) : input.url
-          const method = (
-            init?.method ?? (input instanceof Request ? input.method : 'GET')
-          ).toUpperCase()
-          const info = parseUrl(rawUrl)
-          // 自身端点：事件与 body 都不采（防自埋点循环）
-          if (isSelf(info)) return callFetch(input, init)
-          const url = info?.href ?? truncate(redactSensitiveUrl(rawUrl), 1024)
-          const start = nowMs()
+          const header = (key: string) => attempt(() =>
+            response ? response.headers.get(key) : xhr?.getResponseHeader(key)
+          ) ?? null
+          const length = parseContentLength(header('content-length'))
+          const action = decideBody(info, (header('content-type') ?? '').toLowerCase(), length)
+          const size = { response_size: length ?? undefined }
+          if (action !== 'collect') {
+            return report({ ...size, body_skipped: action === 'skip' ? undefined : action })
+          }
+          if (!current()) return
+          const release = uploader.reserve(maxBytes)
+          if (!release) return report(size)
+          let text: string | undefined
+          let parsed: unknown
+          let eventId: string
           try {
-            const res = await callFetch(input, init)
-            const base: EventProps = {
-              url,
-              method,
-              status: res.status,
-              duration_ms: Math.round(nowMs() - start)
-            }
-            if (!uploader || !info) {
-              report(base)
-              return res
-            }
-            const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-            const contentLength = parseContentLength(res.headers.get('content-length'))
-            const action = decideBody(info, contentType, contentLength)
-            if (action !== 'collect') {
-              report({
-                ...base,
-                response_size: contentLength ?? undefined,
-                body_skipped: action === 'skip' ? undefined : action
-              })
-              return res
-            }
-            // 过滤链通过才 clone 读体；读体异步收尾，不阻塞调用方拿到响应
-            void (async () => {
-              let text: string | null = null
-              try {
-                text = await res.clone().text()
-              } catch {
-                // body 已被消费/流中断：放弃 body，事件元数据照发
-                text = null
+            try {
+              if (response) {
+                const clone = response.clone()
+                if (!current()) {
+                  attempt(() => clone.body?.cancel().catch(() => {}))
+                  return
+                }
+                const body = await readBody(clone, maxBytes, options.requestTimeout, requests)
+                if (typeof body === 'number') {
+                  return report({ response_size: length ?? body, body_skipped: 'size' })
+                }
+                text = body
+              } else {
+                text = xhr?.responseText
               }
-              reportWithBody(base, contentLength, text)
-            })()
-            return res
-          } catch (err) {
-            // 网络失败（reject）：status=0 + error_message
-            report({
-              url,
-              method,
-              status: 0,
-              duration_ms: Math.round(nowMs() - start),
-              error_message: err instanceof Error ? err.message : String(err)
-            })
-            throw err
+            } catch {
+              // 已消费/非文本响应：只采元数据。
+              return report(size)
+            }
+            if (!current()) return
+            if (typeof text !== 'string') return report(size)
+            const bytes = byteLength(text)
+            size.response_size ??= bytes
+            if (bytes > maxBytes) return report({ ...size, body_skipped: 'size' })
+            parsed = parseJson(text)
+            if (parsed === undefined) return report({ ...size, body_skipped: 'unparsable' })
+            eventId = uuid()
+            if (!current()) return
+            const accepted = await client.trackWithReceipt(
+              'api_request', { ...props, ...size, body_ref: eventId }, { eventId, context: snapshot }
+            )
+            if (!accepted) return
+          } finally {
+            release()
           }
+          if (current()) uploader.push(text, eventId, parsed, current)
         }
-        teardowns.push(() => {
-          window.fetch = origFetch
-        })
-      }
-
-      // XHR 包装
-      if (typeof XMLHttpRequest !== 'undefined') {
-        type XhrMeta = { method: string; url: string; info: UrlInfo | null; start: number }
-        const proto = XMLHttpRequest.prototype
-        const origOpen = proto.open
-        const origSend = proto.send
-        proto.open = function (
-          this: XMLHttpRequest,
-          method: string,
-          url: string | URL,
-          async?: boolean,
-          username?: string | null,
-          password?: string | null
-        ) {
-          ;(this as XMLHttpRequest & { __mst?: XhrMeta }).__mst = {
-            method: String(method).toUpperCase(),
-            url: String(url),
-            info: parseUrl(String(url)),
-            start: 0
-          }
-          return origOpen.call(this, method, url, async ?? true, username, password)
-        } as typeof origOpen
-        proto.send = function (
-          this: XMLHttpRequest,
-          body?: Document | XMLHttpRequestBodyInit | null
-        ) {
-          const meta = (this as XMLHttpRequest & { __mst?: XhrMeta }).__mst
-          if (!meta || isSelf(meta.info)) return origSend.call(this, body)
-          meta.start = nowMs()
-          this.addEventListener('loadend', () => {
-            const base: EventProps = {
-              url: meta.info?.href ?? truncate(redactSensitiveUrl(meta.url), 1024),
-              method: meta.method,
-              status: this.status,
-              duration_ms: Math.round(nowMs() - meta.start)
-            }
-            // 网络失败（error/timeout/abort）：XHR 无细粒度原因，status=0 + error_message
-            if (this.status === 0) {
-              report({ ...base, error_message: 'network error' })
-              return
-            }
-            if (!uploader || !meta.info) {
-              report(base)
-              return
-            }
-            let contentType = ''
-            let contentLength: number | null = null
-            try {
-              contentType = (this.getResponseHeader('content-type') ?? '').toLowerCase()
-              contentLength = parseContentLength(this.getResponseHeader('content-length'))
-            } catch {
-              // 跨域受限头部读取失败：按无头信息处理（body 不采，事件照发）
-            }
-            const action = decideBody(meta.info, contentType, contentLength)
-            if (action !== 'collect') {
-              report({
-                ...base,
-                response_size: contentLength ?? undefined,
-                body_skipped: action === 'skip' ? undefined : action
-              })
-              return
-            }
-            // responseType 非文本（json/blob/arraybuffer）时 responseText 抛错：放弃 body
-            let text: string | null = null
-            try {
-              text = typeof this.responseText === 'string' ? this.responseText : null
-            } catch {
-              text = null
-            }
-            reportWithBody(base, contentLength, text)
-          })
-          return origSend.call(this, body)
-        } as typeof origSend
-        teardowns.push(() => {
-          proto.open = origOpen
-          proto.send = origSend
-        })
-      }
+      })
 
       return () => {
-        for (const fn of teardowns) fn()
+        tornDown = true
         uploader?.destroy()
+        requests.forEach(attempt)
+        unsubscribe()
       }
     }
   }

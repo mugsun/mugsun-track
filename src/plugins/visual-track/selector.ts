@@ -1,4 +1,5 @@
 import type { VisualRule } from '../../types'
+import { createIsMasked, elementText } from '../element-text'
 
 /** 圈选 selector 上限（与 track_visual_rule.selector VARCHAR(512) 对齐） */
 const MAX_SELECTOR_LEN = 512
@@ -72,7 +73,8 @@ export function generateSelector(el: Element, doc: Document): string | null {
 export function matchesRule(
   el: Element,
   rule: VisualRule,
-  currentRoutePath: string | null
+  currentRoutePath: string | null,
+  isMasked = createIsMasked([])
 ): boolean {
   try {
     if (!el.closest(rule.selector)) return false
@@ -80,6 +82,6 @@ export function matchesRule(
     return false
   }
   if (rule.routePath && !(currentRoutePath ?? '').startsWith(rule.routePath)) return false
-  if (rule.matchText && !(el.textContent ?? '').includes(rule.matchText)) return false
+  if (rule.matchText && !elementText(el, isMasked, Infinity).includes(rule.matchText)) return false
   return true
 }

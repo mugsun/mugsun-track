@@ -1,5 +1,39 @@
 import type { PluginContext, RouteInfo, TrackPlugin } from '../types'
-import { getPageTracker, type PageTracker } from './page-tracker'
+import { getPageTracker, watchVisibility } from './page-tracker'
+
+const subscriptions = new WeakMap<History, {
+  listeners: Set<() => void>
+  restore: Array<() => void>
+}>()
+
+function subscribeHistory(history: History, onNav: () => void): () => void {
+  let entry = subscriptions.get(history)
+  if (!entry) {
+    const listeners = new Set<() => void>()
+    const restore = (['pushState', 'replaceState'] as const).map((method) => {
+      const original = history[method]
+      const wrapped: History[typeof method] = function (this: History, ...args) {
+        const result = original.apply(this, args)
+        listeners.forEach((notify) => notify())
+        return result
+      }
+      history[method] = wrapped
+      return () => {
+        // 保留宿主在 SDK 之后安装的包装。
+        if (history[method] === wrapped) history[method] = original
+      }
+    })
+    entry = { listeners, restore }
+    subscriptions.set(history, entry)
+  }
+  const { listeners, restore } = entry
+  listeners.add(onNav)
+  return () => {
+    if (!listeners.delete(onNav) || listeners.size) return
+    restore.forEach((undo) => undo())
+    subscriptions.delete(history)
+  }
+}
 
 export interface PageviewPluginOptions {
   /**
@@ -7,6 +41,8 @@ export interface PageviewPluginOptions {
    * （vue-router 集成时开启，afterEach 里能拿到 matched 路由模板）
    */
   manual?: boolean
+  /** 手动模式首屏沿用路由器的路径与模板（包括 hash 模式和非根 base）。 */
+  initialRoute?: () => RouteInfo | undefined
 }
 
 /**
@@ -19,7 +55,7 @@ export function pageviewPlugin(opts: PageviewPluginOptions = {}): TrackPlugin {
     setup(ctx: PluginContext) {
       if (typeof window === 'undefined' || typeof document === 'undefined') return
       const { client } = ctx
-      const tracker: PageTracker = getPageTracker(ctx)
+      const tracker = getPageTracker(ctx)
       let current: RouteInfo | null = null
       // 页面身份 = pathname + hash（hash 模式路由的路径在 hash 里；query 变化不算切页）
       let currentKey = ''
@@ -60,10 +96,25 @@ export function pageviewPlugin(opts: PageviewPluginOptions = {}): TrackPlugin {
         title: document.title
       })
 
-      emitView(fromLocation(), pageKey())
+      const initial = () => {
+        if (!opts.manual) return fromLocation()
+        const route = opts.initialRoute?.()
+        if (route) return route
+        const info = fromLocation()
+        const hash = window.location.hash
+        if (hash.startsWith('#/')) info.url_path = hash.slice(1).split(/[?#]/)[0]
+        return info
+      }
+      const first = initial()
+      emitView(first, opts.manual ? first.url_path : pageKey())
+      const unwatch = watchVisibility(tracker)
 
       if (opts.manual) {
-        return client.onRouteChange((info) => emitView(info, info.url_path))
+        const off = client.onRouteChange((info) => emitView(info, info.url_path))
+        return () => {
+          off()
+          unwatch()
+        }
       }
 
       // 自动模式：history hook + popstate/hashchange
@@ -79,23 +130,16 @@ export function pageviewPlugin(opts: PageviewPluginOptions = {}): TrackPlugin {
           emitView(fromLocation(), pageKey())
         }, 0)
       }
-      const wrap = (type: 'pushState' | 'replaceState') => {
-        const orig = window.history[type]
-        window.history[type] = function (this: History, ...args: Parameters<History['pushState']>) {
-          const ret = orig.apply(this, args)
-          onNav()
-          return ret
-        } as History[typeof type]
-      }
-      wrap('pushState')
-      wrap('replaceState')
+      const unsubscribe = subscribeHistory(window.history, onNav)
       window.addEventListener('popstate', onNav)
       window.addEventListener('hashchange', onNav)
 
       return () => {
+        unsubscribe()
+        unwatch()
         window.removeEventListener('popstate', onNav)
         window.removeEventListener('hashchange', onNav)
-        if (timer) clearTimeout(timer)
+        if (timer !== null) clearTimeout(timer)
       }
     }
   }

@@ -9,7 +9,539 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+it('异步钩子占位达到上限后拒绝，超时回执失败并释放下一条的名额', async () => {
+  vi.useFakeTimers()
+  const beforeSend = vi.fn(async (e: TrackEvent) => {
+    if (e.event === 's1') return new Promise<never>(() => {})
+    return e
+  })
+  const { client, sent } = createTestClient({
+    beforeSend, maxPendingBeforeSend: 1, beforeSendTimeoutMs: 10, beforeSendOnError: 'keep'
+  })
+  const pending = client.trackWithReceipt('s1')
+  expect(await client.trackWithReceipt('v1')).toBe(false)
+  expect(beforeSend).toHaveBeenCalledOnce()
+  const flushing = client.flush()
+  await vi.advanceTimersByTimeAsync(10)
+  expect(await pending).toBe(false)
+  expect(await flushing).toBe(true)
+  expect(await client.trackWithReceipt('v1')).toBe(true)
+  await client.flush()
+  expect(allEvents(sent).map(e => e.event)).toEqual(['$session_start', 'v1'])
+})
+
+it.each(['sync', 'throw', 'resolve', 'reject'])('同步重入不能绕过 beforeSend 上限，%s 后归还名额', async mode => {
+  let nested: string | null | undefined
+  const { client } = createTestClient({
+    maxPendingBeforeSend: 1, beforeSendOnError: 'drop',
+    beforeSend(event) {
+      if (event.event !== 'v1') return event
+      nested = client.track('s1')
+      if (mode === 'throw') throw new Error('v1')
+      if (mode === 'reject') return Promise.reject(new Error('v1'))
+      return mode === 'resolve' ? Promise.resolve(event) : event
+    }
+  })
+  const accepted = client.trackWithReceipt('v1')
+  expect(nested).toBeNull()
+  const sync = mode === 'sync' || mode === 'throw'
+  expect(!!client.track('tok-a')).toBe(sync)
+  expect(await accepted).toBe(mode === 'sync' || mode === 'resolve')
+  expect(await client.trackWithReceipt('s1')).toBe(true)
+})
+
+it('异步钩子跨过最大队龄后不给入队回执，正常事件仍入队', async () => {
+  const { client, clock, store } = createTestClient({ queueMaxAge: 1, beforeSend: async e => e })
+  const put = vi.spyOn(store, 'put')
+  const late = client.trackWithReceipt('s1')
+  clock.advance(2)
+  expect(await late).toBe(false)
+  expect(await client.trackWithReceipt('v1')).toBe(true)
+  await client.flush()
+  expect(put.mock.calls.flatMap(([, rows]) => rows.map(r => r.event))).not.toContain('s1')
+})
+
+describe('采集边界与会话', () => {
+  it('顶层 toJSON 访问器在展开属性时抛错也只丢弃本条', async () => {
+    const { client, sent, attempts } = createTestClient()
+    const log = vi.spyOn(client, 'log')
+    client.track('a')
+    expect(client.track('bad', { get toJSON() { throw new Error('v1') } })).toBeNull()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('serialization'))
+    client.track('b')
+    expect(await client.flush()).toBe(true)
+    expect(attempts).toHaveLength(1)
+    expect(allEvents(sent).map((e) => e.event)).toEqual(['$session_start', 'a', 'b'])
+  })
+
+  it('授权前零写入，首次访问与超时后的访问各只产生一次会话起始', async () => {
+    const kv = new MemoryKeyValueStore()
+    const set = vi.spyOn(kv, 'setItem')
+    const remove = vi.spyOn(kv, 'removeItem')
+    const { client, clock, sent } = createTestClient({ requireConsent: true, sessionTimeout: 10 }, { kv })
+    expect(client.getSessionId()).toBe('')
+    expect(client.peekSessionId()).toBeNull()
+    expect(client.track('skip')).toBeNull()
+    client.reset()
+    expect(set).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+    client.optIn()
+    const first = client.getSessionId()
+    client.track('a')
+    clock.advance(11)
+    const second = client.getSessionId()
+    client.track('b')
+    await client.flush()
+    expect(first).toBeTruthy()
+    expect(second).not.toBe(first)
+    expect(allEvents(sent).map((e) => [e.event, e.session_id])).toEqual([
+      ['$session_start', first], ['a', first], ['$session_end', first],
+      ['$session_start', second], ['b', second]
+    ])
+  })
+
+  it('beforeSend 引入的坏值只丢弃本条，后续事件仍可正常发送', async () => {
+    const t = createTestClient({
+      beforeSend: (e) => e.event === 'bad' ? { ...e, props: { n: BigInt(1) } } : e
+    })
+    t.client.track('a')
+    expect(t.client.track('bad')).toBeNull()
+    t.client.track('b')
+    expect(await t.client.flush()).toBe(true)
+    expect(allEvents(t.sent).map((e) => e.event)).toEqual(['$session_start', 'a', 'b'])
+  })
+
+  it('首次取会话和超时轮换各只发一次生命周期事件，peek 不续期', async () => {
+    const { client, clock, sent } = createTestClient({ sessionTimeout: 10 })
+    expect(client.peekSessionId()).toBeNull()
+    const a = client.getSessionId()
+    clock.advance(5)
+    expect(client.getSessionId()).toBe(a)
+    clock.advance(9)
+    expect(client.peekSessionId()).toBe(a)
+    clock.advance(2)
+    const b = client.getSessionId()
+    expect(b).not.toBe(a)
+    client.track('v1')
+    await client.flush()
+    expect(allEvents(sent).map((e) => [e.event, e.session_id])).toEqual([
+      ['$session_start', a], ['$session_end', a], ['$session_start', b], ['v1', b]
+    ])
+    expect(allEvents(sent)[1].props.duration_ms).toBe(5)
+  })
+
+  it('会话监听器同步打点时起始事件已入队', async () => {
+    const { client, sent } = createTestClient()
+    client.onSessionChange(() => client.track('v1'))
+    client.getSessionId()
+    await client.flush()
+    expect(allEvents(sent).map((e) => e.event)).toEqual(['$session_start', 'v1'])
+  })
+
+  it('撤回后登出立即清空内存身份，重新同意后持久化并轮换会话', () => {
+    const { client, kv } = createTestClient()
+    client.identify('v1')
+    const previous = client.getSessionId()
+    client.optOut()
+    const set = vi.spyOn(kv, 'setItem')
+    const remove = vi.spyOn(kv, 'removeItem')
+    client.reset()
+    expect(client.getUserId()).toBeNull()
+    expect(set).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+    client.optIn()
+    expect(client.getSessionId()).not.toBe(previous)
+    expect(createTestClient({}, { kv }).client.getUserId()).toBeNull()
+  })
+
+  it.each(['consent', 'optOut', 'disabled', 'destroy'])('%s 下访问会话和重置不写 KV', (mode) => {
+    const kv = new MemoryKeyValueStore()
+    const set = vi.spyOn(kv, 'setItem')
+    const remove = vi.spyOn(kv, 'removeItem')
+    const { client } = createTestClient({
+      requireConsent: mode === 'consent', enabled: mode !== 'disabled'
+    }, { kv })
+    if (mode === 'optOut' || mode === 'destroy') {
+      client.getSessionId()
+      client[mode]()
+      set.mockClear()
+      remove.mockClear()
+    }
+    expect(client.getSessionId()).toBe('')
+    expect(client.peekSessionId()).toBeNull()
+    client.identify('v1')
+    client.track('a')
+    client.reset()
+    expect(set).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+    if (mode === 'consent') {
+      client.grantConsent()
+      expect(client.getSessionId()).toBeTruthy()
+      expect(set).toHaveBeenCalled()
+    }
+  })
+
+  it.each(['reset', 'optOut'] as const)('%s 清掉进行中的计时', async (action) => {
+    const { client, clock, sent } = createTestClient()
+    client.timeEvent('v1')
+    clock.advance(15)
+    client[action]()
+    if (action === 'optOut') client.optIn()
+    client.track('v1')
+    await client.flush()
+    expect(allEvents(sent).find((e) => e.event === 'v1')!.props).not.toHaveProperty('duration_ms')
+  })
+
+  it.each([/v1/g, /v1/y])('忽略规则 %s 连续匹配且保留调用方 lastIndex', (pattern) => {
+    pattern.lastIndex = 1
+    const { client } = createTestClient({ ignoreErrors: [pattern] })
+    expect(client.isIgnoredError(null, 'v1')).toBe(true)
+    expect(client.isIgnoredError(null, 'v1')).toBe(true)
+    expect(pattern.lastIndex).toBe(1)
+  })
+})
+
+describe('生命周期、身份与入队回执', () => {
+  it('采样和授权拒绝返回 false，跨代回调丢弃', async () => {
+    const skipped = createTestClient({ sampleRate: 0 })
+    expect(await skipped.client.trackWithReceipt('v1')).toBe(false)
+    const { client } = createTestClient({ requireConsent: true })
+    expect(await client.trackWithReceipt('v1')).toBe(false)
+    client.optIn()
+    const empty = client.captureContext()
+    expect(empty.sessionId).toBeNull()
+    expect(await client.trackWithReceipt('v1')).toBe(true)
+    const original = client.captureContext()
+    expect(client.isContextCurrent(original)).toBe(true)
+    client.identify('s1')
+    expect(client.isContextCurrent(original)).toBe(false)
+    const loggedIn = client.captureContext()
+    client.reset()
+    client.identify('v1')
+    expect(client.isContextCurrent(loggedIn)).toBe(false)
+    expect(client.isLifecycleCurrent(loggedIn.lifecycleGen)).toBe(true)
+    client.optOut()
+    client.optIn()
+    expect(client.isLifecycleCurrent(loggedIn.lifecycleGen)).toBe(false)
+    const active = client.captureContext()
+    client.destroy()
+    expect(client.isLifecycleCurrent(active.lifecycleGen)).toBe(false)
+  })
+
+  it('超量与超时都丢弃，即使设置 keep，迟到的结果也不再入队', async () => {
+    vi.useFakeTimers()
+    let release!: (value: undefined) => void
+    const beforeSend = vi.fn(() => new Promise<undefined>((done) => { release = done }))
+    const t = createTestClient({ beforeSend, beforeSendOnError: 'keep', maxPendingBeforeSend: 1, beforeSendTimeoutMs: 20 })
+    const first = t.client.trackWithReceipt('v1')
+    expect(await t.client.trackWithReceipt('s1')).toBe(false)
+    expect(beforeSend).toHaveBeenCalledOnce()
+    const flush = t.client.flush()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(await first).toBe(false)
+    expect(await flush).toBe(true)
+    release(undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(allEvents(t.sent).map(e => e.event)).toEqual(['$session_start'])
+    expect(t.client.queueSize).toBe(0)
+  })
+
+  it('异步回执以最终钩子决定为准，撤回立即结束等待', async () => {
+    const t = createTestClient({ beforeSend: async (event) => {
+      if (event.event === 'v1') return null
+      if (event.event === 's1') return event
+      return new Promise<never>(() => {})
+    } })
+    expect(await t.client.trackWithReceipt('v1')).toBe(false)
+    expect(await t.client.trackWithReceipt('s1')).toBe(true)
+    const waiting = t.client.trackWithReceipt('tok-a')
+    t.client.optOut()
+    expect(await waiting).toBe(false)
+  })
+
+  it('存储、上下文、插件与监听器异常相互隔离', async () => {
+    const fail = () => { throw new Error('v1') }
+    const { client } = createTestClient({ plugins: [{name: 's1', setup: () => fail}] }, {
+      contextProvider: fail, kv: { getItem: fail, setItem: fail, removeItem: fail }
+    })
+    const session = vi.fn()
+    client.onSessionChange(fail)
+    client.onSessionChange(session)
+    client.onRouteChange(fail)
+    client.onError(fail)
+    client.setRoutePathProvider(fail)
+    expect(client.track('v1')).toBeTruthy()
+    expect(session).toHaveBeenCalledOnce()
+    expect(await client.trackWithReceipt('$error')).toBe(true)
+    expect(() => client.notifyRouteChange({ url_path: 's1' })).not.toThrow()
+    expect(() => client.reset()).not.toThrow()
+    expect(() => client.destroy()).not.toThrow()
+  })
+
+  it('清空失败后重启，恢复前重试清空，旧记录不会补发', async () => {
+    const kv = new MemoryKeyValueStore()
+    const queueStore = new MemoryQueueStore()
+    const first = createTestClient({ appKey: 'app-1' }, { kv, queueStore })
+    await first.client.flush()
+    first.state.fail = true
+    first.client.track('v1')
+    await first.client.flush()
+    const clear = vi.spyOn(queueStore, 'clear').mockRejectedValueOnce(new Error('v1'))
+    first.client.optOut()
+    first.client.destroy()
+    await vi.waitFor(() => expect(clear).toHaveBeenCalledOnce())
+    expect(kv.getItem('mst:app-1:pending')).toBeTruthy()
+    const next = createTestClient({ appKey: 'app-1' }, { kv, queueStore })
+    next.client.optIn()
+    await next.client.flush()
+    expect(clear).toHaveBeenCalledTimes(2)
+    expect(kv.getItem('mst:app-1:pending')).toBeNull()
+    expect(next.attempts).toHaveLength(0)
+    expect(await queueStore.load('app-1')).toEqual([])
+  })
+})
+
 describe('撤回同意时作废在途操作', () => {
+  it.each(['optOut', 'destroy'] as const)('%s 作废未完成的恢复、冲刷与定时器', async (end) => {
+    vi.useFakeTimers()
+    const store = new MemoryQueueStore()
+    let release!: (events: TrackEvent[]) => void
+    vi.spyOn(store, 'load').mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          release = r
+        })
+    )
+    const { client, clock, attempts } = createTestClient(
+      { requireConsent: true },
+      { queueStore: store }
+    )
+    client.grantConsent()
+    const flushing = client.flush()
+    client[end]()
+    expect(vi.getTimerCount()).toBe(0)
+    release([
+      {
+        event: 'old',
+        event_id: 'evt-1',
+        ts: clock.now(),
+        session_id: 'sess-1',
+        distinct_id: 'a',
+        user_id: null,
+        props: {}
+      }
+    ])
+    await flushing
+    await client.flushBeacon()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(client.queueSize).toBe(0)
+    expect(attempts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('第二次恢复先完成，迟到的旧副本不得复活或触发重试', async () => {
+    vi.useFakeTimers()
+    const store = new MemoryQueueStore()
+    const releases: Array<(events: TrackEvent[]) => void> = []
+    vi.spyOn(store, 'load').mockImplementation(() => new Promise((r) => releases.push(r)))
+    const { client, clock, sent } = createTestClient(
+      { requireConsent: true },
+      { queueStore: store }
+    )
+    const event = {
+      event: 'new',
+      event_id: 'evt-1',
+      ts: clock.now(),
+      session_id: 'sess-1',
+      distinct_id: 'a',
+      user_id: null,
+      props: {}
+    }
+    client.grantConsent()
+    const first = client.flush()
+    client.optOut()
+    client.grantConsent()
+    await vi.advanceTimersByTimeAsync(0)
+    releases[1]([event])
+    await client.flush()
+    releases[0]([{ ...event, event: 'old' }])
+    await first
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(allEvents(sent)).toEqual([event])
+    expect(vi.getTimerCount()).toBe(1)
+    client.destroy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['optOut', 'destroy', 'regrant'] as const)('异步 beforeSend 跨 %s 失效', async (end) => {
+    vi.useFakeTimers()
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const { client, sent, store } = createTestClient({
+      requireConsent: true,
+      beforeSend: async (e) => {
+        await gate
+        return { ...e, event_id: 'x', props: { k: 'v1' } }
+      }
+    })
+    const error = vi.fn()
+    client.onError(error)
+    client.grantConsent()
+    client.getSessionId()
+    await client.flush()
+    client.track('$error', { k: 'v2' })
+    expect(client.queueSize).toBe(0)
+    const first = client.flush()
+    if (end === 'destroy') client.destroy()
+    else client.optOut()
+    if (end === 'regrant') {
+      client.grantConsent()
+      client.track('new', {}, { eventId: 'evt-1' })
+    }
+    const second = client.flush()
+    release()
+    await Promise.all([first, second])
+    expect(error).not.toHaveBeenCalled()
+    const events = allEvents(sent).slice(1)
+    expect(events).toHaveLength(end === 'regrant' ? 1 : 0)
+    if (end === 'regrant') {
+      expect(events[0]).toMatchObject({ event: 'new', event_id: 'evt-1', props: { k: 'v1' } })
+    }
+    expect(await store.load('test-app')).toEqual([])
+    client.destroy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['keep', 'drop'] as const)(
+    '异步 beforeSend 拒绝时遵守 %s，未决事件不提前发送',
+    async (policy) => {
+      let reject!: (err: Error) => void
+      const promise = new Promise<never>((_, fail) => {
+        reject = fail
+      })
+      const { client, sent } = createTestClient({
+        beforeSend: () => promise,
+        beforeSendOnError: policy
+      })
+      client.track('evt-1')
+      await client.flushBeacon()
+      expect(allEvents(sent).map((e) => e.event)).toEqual(['$session_start'])
+      const pending = client.flush()
+      reject(new Error('v1'))
+      await pending
+      expect(
+        allEvents(sent)
+          .slice(1)
+          .map((e) => e.event)
+      ).toEqual(policy === 'keep' ? ['evt-1'] : [])
+    }
+  )
+
+  it('同步钩子内撤回再授权也不能将原事件带入新队列', async () => {
+    const { client, sent } = createTestClient({
+      beforeSend: (e) => {
+        client.optOut()
+        client.grantConsent()
+        return e
+      }
+    })
+    expect(client.track('old')).toBeNull()
+    await client.flush()
+    expect(allEvents(sent)).toEqual([])
+  })
+
+  it('插件启动时同步撤回，立即清理当前插件并停止后续挂载', () => {
+    vi.useFakeTimers()
+    const teardown = vi.fn()
+    const setup = vi.fn()
+    const { client } = createTestClient({
+      plugins: [
+        {
+          name: 'a',
+          setup: ({ client }) => {
+            client.optOut()
+            return teardown
+          }
+        },
+        { name: 'b', setup }
+      ]
+    })
+    expect(teardown).toHaveBeenCalledOnce()
+    expect(setup).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+    client.destroy()
+  })
+
+  it.each(['destroy', 'optOut'] as const)('%s 释放等待未决钩子的 flush', async (end) => {
+    vi.useFakeTimers()
+    const { client, attempts } = createTestClient({
+      beforeSend: () => new Promise<never>(() => {})
+    })
+    client.track('evt-1')
+    const waiting = client.flush()
+    client[end]()
+    expect(await waiting).toBe(false)
+    expect(client.queueSize).toBe(0)
+    expect(attempts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('压缩超时后迟到结果不得发送，销毁取消唯一的重试', async () => {
+    vi.useFakeTimers()
+    let finish!: (value: ArrayBuffer) => void
+    const fetch = vi.fn()
+    const xhr = vi.fn()
+    const gzip = vi.fn(
+      () =>
+        new Promise<ArrayBuffer>((r) => {
+          finish = r
+        })
+    )
+    const transport = new Transport('/collect', { gzip, fetch, xhr })
+    const { client } = createTestClient({ requestTimeout: 25 }, { transport })
+    client.track('evt-1', { k: 'a'.repeat(1024) })
+    const waiting = client.flush()
+    await vi.advanceTimersByTimeAsync(25)
+    expect(gzip).toHaveBeenCalledOnce()
+    expect(await waiting).toBe(false)
+    expect(vi.getTimerCount()).toBe(2)
+    finish(new ArrayBuffer(1))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(xhr).not.toHaveBeenCalled()
+    client.destroy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('普通请求在途且 beacon 拒绝入队，不启动重复 fetch 或第二个重试', async () => {
+    vi.useFakeTimers()
+    let finish!: () => void
+    const pending = new Promise<void>((r) => {
+      finish = r
+    })
+    const fetch = vi.fn(async () => {
+      await pending
+      return { ok: false, status: 429 }
+    })
+    const beacon = vi.fn(() => false)
+    const transport = new Transport('/collect', { fetch, beacon })
+    const { client } = createTestClient({}, { transport })
+    await client.flush()
+    client.track('evt-1')
+    const normal = client.flush()
+    expect(await client.flushBeacon()).toBe(false)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(beacon).toHaveBeenCalledOnce()
+    finish()
+    expect(await normal).toBe(false)
+    expect(client.queueSize).toBe(2)
+    expect(vi.getTimerCount()).toBe(2)
+    client.destroy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('旧确认的 remove 在途时撤回再授权，不会删除同 ID 的新副本', async () => {
     vi.useFakeTimers()
     const store = new MemoryQueueStore()
@@ -34,7 +566,7 @@ describe('撤回同意时作废在途操作', () => {
     t.state.fail = true
     t.client.track('new', {}, { eventId: 'shared' })
     await vi.advanceTimersByTimeAsync(0)
-    expect((await store.load('test-app')).map((e) => e.event)).toEqual(['old'])
+    expect((await store.load('test-app')).map((e) => e.event)).toEqual(['$session_start', 'old'])
     release()
     expect(await first).toBe(false)
     await vi.advanceTimersByTimeAsync(0)

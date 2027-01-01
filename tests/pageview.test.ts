@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { pageleavePlugin } from '../src/plugins/pageleave'
 import { pageviewPlugin } from '../src/plugins/pageview'
 import { allEvents, createTestClient, destroyAllClients } from './helpers'
 
@@ -8,6 +9,77 @@ afterEach(() => destroyAllClients())
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 describe('pageview 插件（SPA 路由配对）', () => {
+  it('先销毁首个订阅者，后创建的实例仍能接收两种 History 导航', async () => {
+    const { history } = window
+    const { pushState, replaceState } = history
+    const originalUrl = window.location.href
+    const a = createTestClient({ plugins: [pageviewPlugin()] })
+    const b = createTestClient({ plugins: [pageviewPlugin()] })
+    try {
+      await Promise.all([a.client.flush(), b.client.flush()])
+      a.sent.length = b.sent.length = 0
+      a.client.destroy()
+      for (const method of ['pushState', 'replaceState'] as const) {
+        history[method]({}, '', '/' + method)
+        await sleep(5)
+      }
+      await b.client.flush()
+      expect(a.sent).toHaveLength(0)
+      expect(allEvents(b.sent).map((e) => e.event)).toEqual([
+        '$pageleave', '$pageview', '$pageleave', '$pageview'
+      ])
+      b.client.destroy()
+      expect(history.pushState).toBe(pushState)
+      expect(history.replaceState).toBe(replaceState)
+    } finally {
+      replaceState.call(history, null, '', originalUrl)
+    }
+  })
+
+  it('多实例共用 History 包装，反复授权后不重复，最后解绑恢复原方法和可见性监听', async () => {
+    const { history } = window
+    const initialUrl = window.location.href
+    const { pushState, replaceState } = history
+    const add = vi.spyOn(document, 'addEventListener')
+    const remove = vi.spyOn(document, 'removeEventListener')
+    try {
+      const a = createTestClient({ plugins: [pageviewPlugin(), pageleavePlugin()] })
+      const shared = history.pushState
+      expect(shared).not.toBe(pushState)
+      const b = createTestClient({ plugins: [pageviewPlugin()] })
+      expect(history.pushState).toBe(shared)
+      a.client.optOut()
+      expect(history.pushState).toBe(shared)
+      history.pushState({}, '', '/b-only')
+      await sleep(5)
+      await b.client.flush()
+      expect(allEvents(b.sent).filter((e) => e.event === '$pageview')).toHaveLength(2)
+      b.client.destroy()
+      expect(history.pushState).toBe(pushState)
+      expect(history.replaceState).toBe(replaceState)
+      for (const method of ['pushState', 'replaceState'] as const) {
+        a.client.optIn()
+        await a.client.flush()
+        a.sent.length = 0
+        history[method]({}, '', '/' + method)
+        await sleep(5)
+        await a.client.flush()
+        expect(allEvents(a.sent).map((e) => e.event)).toEqual(['$pageleave', '$pageview'])
+        a.client.optOut()
+        expect(history[method]).toBe(method === 'pushState' ? pushState : replaceState)
+      }
+      const listeners = add.mock.calls.filter(([name]) => name === 'visibilitychange')
+      expect(listeners.length).toBeGreaterThan(0)
+      for (const [, listener] of listeners) {
+        expect(remove).toHaveBeenCalledWith('visibilitychange', listener)
+      }
+    } finally {
+      add.mockRestore()
+      remove.mockRestore()
+      replaceState.call(history, null, '', initialUrl)
+    }
+  })
+
   it('首屏只发 $pageview，不带 $pageleave', async () => {
     const t = createTestClient({ plugins: [pageviewPlugin()] })
     await t.client.flush()
@@ -76,5 +148,30 @@ describe('pageview 插件（SPA 路由配对）', () => {
     expect(leave).toBeTruthy()
     expect(view?.props.url_path).toBe('/user/42/detail')
     expect(view?.props.route_path).toBe('/user/:id/detail')
+  })
+})
+
+describe('手动首屏和路由通知使用同一个路径', () => {
+  it.each(['/v1#s1', '/#/v1?s1=v1'])('%s 首次补全模板不重置计时', async (path) => {
+    const original = window.location.href
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      window.history.replaceState({}, '', path)
+      const t = createTestClient({ plugins: [pageviewPlugin({ manual: true })] })
+      now.mockReturnValue(1100)
+      t.client.notifyRouteChange({ url_path: '/v1', route_path: '/:v1' })
+      await t.client.flush()
+      expect(allEvents(t.sent).filter((e) => e.event === '$pageview')).toHaveLength(1)
+      expect(allEvents(t.sent).filter((e) => e.event === '$pageleave')).toHaveLength(0)
+      now.mockReturnValue(1200)
+      t.client.notifyRouteChange({ url_path: '/s1' })
+      await t.client.flush()
+      const leave = allEvents(t.sent).filter((e) => e.event === '$pageleave')
+      expect(leave).toHaveLength(1)
+      expect(leave[0].props).toMatchObject({ url_path: '/v1', route_path: '/:v1', duration_ms: 200 })
+    } finally {
+      now.mockRestore()
+      window.history.replaceState({}, '', original)
+    }
   })
 })

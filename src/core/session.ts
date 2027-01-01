@@ -1,5 +1,5 @@
 import type { KeyValueStore } from '../types'
-import { safeParse, uuid } from './utils'
+import { jsonSlot, uuid } from './utils'
 
 export interface SessionState {
   id: string
@@ -22,30 +22,34 @@ export interface TouchResult {
  * 因此跨标签页的续期即时可见。
  */
 export class SessionManager {
-  constructor(
-    private kv: KeyValueStore,
-    private storageKey: string,
-    private timeoutMs: number = 30 * 60 * 1000
-  ) {}
+  private _t_kv: ReturnType<typeof jsonSlot<SessionState>>
+  private _t_timeoutMs: number
 
-  touch(now: number): TouchResult {
-    const saved = this.current()
-    const isNew = !saved || now - saved.lastActivity > this.timeoutMs
-    const session = isNew
-      ? { id: uuid(), startAt: now, lastActivity: now }
-      : { ...saved, lastActivity: now }
-    try {
-      this.kv.setItem(this.storageKey, JSON.stringify(session))
-    } catch {
-      // 写失败时下次 touch 重建
-    }
-    return { session, isNew, expired: isNew ? saved : null }
+  constructor(
+    kv: KeyValueStore,
+    storageKey: string,
+    timeoutMs: number = 1_800_000
+  ) {
+    this._t_kv = jsonSlot(kv, storageKey)
+    this._t_timeoutMs = timeoutMs
   }
 
-  /** 只读当前会话（不续期） */
-  current(): SessionState | null {
-    const s = safeParse<SessionState>(this.kv.getItem(this.storageKey))
-    if (!s || typeof s.id !== 'string') return null
-    return s
+  touch(now: number): TouchResult {
+    // 同步 API 无法等待 Web Locks。提交前复读，写后仅赢家能发出轮换事件。
+    const latest = this.current(now) ?? this.current()
+    const isNew = !latest || now - latest.lastActivity > this._t_timeoutMs
+    const session = isNew ? { id: uuid(), startAt: now, lastActivity: now } : latest
+    if (session.lastActivity < now) session.lastActivity = now
+    this._t_kv(session)
+    const winner = this.current() ?? session
+    const rotated = isNew && winner.id === session.id
+    return { session: winner, isNew: rotated, expired: rotated ? latest : null }
+  }
+
+  /** 只读不续期。传 now 时只返回有效会话，touch 仍需读取旧值以发送结束事件。 */
+  current(now?: number): SessionState | null {
+    const s = this._t_kv()
+    return s?.id && typeof s.id === 'string' && Number.isFinite(s.lastActivity) &&
+      (now === undefined || now - s.lastActivity <= this._t_timeoutMs) ? s : null
   }
 }

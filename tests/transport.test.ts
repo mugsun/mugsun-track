@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Transport, type TransportDeps } from '../src/core/transport'
 
 const payload = { app_key: 'app', events: [{ event_id: 'x' }] }
@@ -148,4 +148,20 @@ describe('Transport 降级链', () => {
     })
     expect(await down.sendDetailed(payload)).toEqual({ ok: false, status: 0 })
   })
+})
+
+it('压缩后与降级前分别复核授权', async () => {
+  let allow = true
+  const xhr = vi.fn()
+  const fetch = vi.fn(async () => { allow = false; throw new Error('v1') })
+  const transport = new Transport('https://api.example.test', {
+    fetch, xhr, gzip: async () => { allow = false; return new ArrayBuffer(1) }
+  })
+  const opts = { canSend: () => allow }
+  expect(await transport.send('v1'.repeat(700), opts)).toBe(false)
+  expect(fetch).not.toHaveBeenCalled()
+  allow = true
+  expect(await transport.send('s1', opts)).toBe(false)
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(xhr).not.toHaveBeenCalled()
 })

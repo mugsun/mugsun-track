@@ -1,4 +1,5 @@
 import type {
+  BeforeSendResult,
   Clock,
   KeyValueStore,
   PluginContext,
@@ -7,6 +8,8 @@ import type {
   ReplayController,
   ResolvedTrackOptions,
   RouteInfo,
+  TrackContext,
+  UnloadBudget,
   TrackEvent,
   TrackOptions,
   TrackPayload
@@ -21,13 +24,20 @@ import { TimeEventTracker } from './timeEvent'
 import { Transport } from './transport'
 import { isIgnoredError } from './errorFilter'
 import type { Pinger, SelfCheckReport, SelfCheckRunner } from './selfCheck'
-import { redactSensitiveUrl, sanitizeProps, truncate, uuid } from './utils'
+import { attempt, bounded, byteLength, stringify, redactSensitiveUrl, sanitizeProps, truncate, uuid } from './utils'
 
 export interface ClientDeps {
   kv: KeyValueStore
   queueStore: QueueStore
   transport: Transport
   clock: Clock
+  unloadBudget?: UnloadBudget
+  consent?: {
+    listen(revoke: () => void): () => void
+    change(allow: boolean): void
+    revoked(): boolean
+  }
+  withSessionLock?: (run: () => void, stops: Set<() => void>) => Promise<void> | void
   /** 浏览器公共属性（url/referrer/UTM/screen 等），core 之外注入 */
   contextProvider?: () => Props
   configFetcher?: ConfigFetcher
@@ -63,132 +73,225 @@ export interface ExposureParams {
   props?: Props
 }
 
-const OPTOUT_SUFFIX = 'optout'
-const CONSENT_SUFFIX = 'consent'
+function subscribe<T>(listeners: Set<T>, listener: T) {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+function notify<T>(listeners: Set<(value: T) => void>, value: T) {
+  for (const fn of [...listeners]) attempt(() => fn(value))
+}
+
+interface SubmitOptions {
+  eventId?: string
+  /** 异步采集从请求开始到最终入队必须仍属于原上下文。 */
+  context?: TrackContext
+}
 
 export class TrackClient {
   readonly options: ResolvedTrackOptions
   /** 回放插件挂载点：replay 插件 setup 时注册，teardown 摘除；未加载回放插件时恒为 null */
   replay: ReplayController | null = null
 
-  private identity: IdentityManager
-  private session: SessionManager
-  private queue: EventQueue
-  private timeEvents: TimeEventTracker
-  private remoteConfig: RemoteConfigManager
-  private superProps: Props = {}
-  private sampled: boolean
-  private locallyEnabled: boolean
-  private bindLifecycle?: ClientDeps['bindLifecycle']
-  private optedOut: boolean
-  private consented: boolean
-  private started = false
-  private prefix: string
-  private routePathProvider: (() => string | undefined) | null = null
-  private routeListeners = new Set<(info: RouteInfo) => void>()
-  private boundSession?: string | null
-  private sessionListeners = new Set<(sessionId: string | null) => void>()
-  private errorListeners = new Set<(props: Props) => void>()
-  private exposureDelegate: ((el: Element, params: ExposureParams) => void) | null = null
-  private teardowns: Array<() => void> = []
-  private contextProvider?: () => Props
-  private clock: Clock
-  private kv: KeyValueStore
-  private transport: Transport
-  private dnt: boolean
-  private gpc: boolean
-  private ping?: Pinger
-  private selfCheckRunner?: SelfCheckRunner
+  private _t_life = 0
+  private _t_account = 0
+  private _t_unlisten?: () => void
+  private _t_identity: IdentityManager
+  private _t_session: SessionManager
+  private _t_queue: EventQueue
+  private _t_timers: TimeEventTracker
+  private _t_config: RemoteConfigManager
+  private _t_props: Props = {}
+  private _t_sampled!: boolean
+  private _t_local: boolean
+  private _t_optedOut: boolean
+  // 曾获授权的实例即使再次收到撤回，也要清理持久队列。当前授权还受 optedOut 约束。
+  private _t_consented: boolean
+  private _t_flag: (key: string, on?: boolean) => void
+  private _t_routePath?: (() => string | undefined) | null
+  private _t_routes = new Set<(info: RouteInfo) => void>()
+  private _t_sessionId?: string | null
+  private _t_logout?: boolean
+  private _t_sessions = new Set<(sessionId: string | null) => void>()
+  private _t_errors = new Set<(props: Props) => void>()
+  private _t_expose?: ((el: Element, params: ExposureParams) => void) | null
+  private _t_teardowns?: Set<() => void>
+  private _t_pending = new Set<unknown>()
+  private _t_dnt: boolean
+  private _t_gpc: boolean
 
-  constructor(options: TrackOptions, deps: ClientDeps) {
-    this.options = resolveOptions(options)
-    this.clock = deps.clock
-    this.contextProvider = deps.contextProvider
-    this.kv = deps.kv
-    this.transport = deps.transport
-    this.bindLifecycle = deps.bindLifecycle
-    this.locallyEnabled = this.options.enabled
+  private _t_deps: ClientDeps
 
-    const prefix = `${this.options.storagePrefix}:${this.options.appKey}`
-    this.prefix = prefix
+  constructor(
+    options: TrackOptions,
+    deps: ClientDeps
+  ) {
+    this._t_deps = deps
+
+    const config = this.options = resolveOptions(options)
+    const { kv, clock } = deps
+    // 保留本地开关，缓存只影响本次是否启动采集。
+    const { enabled, appKey } = config
+
+    const prefix = config.storagePrefix + ':' + appKey + ':'
+    this._t_flag = (key, on) =>
+      attempt(() => kv[on ? 'setItem' : 'removeItem'](prefix + key, '1'))
 
     // 远端配置（上次缓存）先落地到 options
-    this.remoteConfig = new RemoteConfigManager(
-      deps.kv,
-      `${prefix}:config`,
-      `${this.options.endpoint}/track/config?app_key=${encodeURIComponent(this.options.appKey)}`,
+    this._t_config = new RemoteConfigManager(
+      kv,
+      prefix + 'config',
+      config.endpoint + '/track/config?app_key=' + encodeURIComponent(appKey),
       deps.configFetcher ?? null
     )
     // 上次启动缓存的远端配置本次先生效；fetchRemoteConfig 只控制是否再拉新配置
-    this.remoteConfig.applyTo(this.options)
+    this._t_config.applyTo(config)
 
-    this.optedOut = deps.kv.getItem(`${prefix}:${OPTOUT_SUFFIX}`) === '1'
-    this.consented =
-      !this.options.requireConsent || deps.kv.getItem(`${prefix}:${CONSENT_SUFFIX}`) === '1'
-    this.dnt = this.options.respectDnt && (deps.isDnt?.() ?? false)
-    this.gpc = this.options.respectGpc && (deps.isGpc?.() ?? false)
-    this.ping = deps.ping
-    this.selfCheckRunner = deps.selfCheck
+    const saved = (key: string) => attempt(() => kv.getItem(prefix + key)) === '1'
+    this._t_optedOut = !!deps.consent?.revoked() || saved('optout')
+    this._t_consented = !config.requireConsent || saved('consent')
+    this._t_dnt = config.respectDnt && !!deps.isDnt?.()
+    this._t_gpc = config.respectGpc && !!deps.isGpc?.()
+    this._t_local = enabled && !this._t_dnt && !this._t_gpc
 
-    this.identity = new IdentityManager(deps.kv, `${prefix}:identity`, !this.disabled)
-    this.session = new SessionManager(deps.kv, `${prefix}:session`, this.options.sessionTimeout)
-    this.timeEvents = new TimeEventTracker(deps.clock)
-    this.sampled = this.sample()
+    this._t_identity = new IdentityManager(kv, prefix + 'identity', !this._t_disabled)
+    this._t_session = new SessionManager(kv, prefix + 'session', config.sessionTimeout)
+    this._t_timers = new TimeEventTracker(clock)
+    this._t_sample()
 
-    this.queue = new EventQueue({
-      appKey: this.options.appKey,
+    const payload = (events: TrackEvent[]): TrackPayload => ({
+      app_key: appKey,
+      schema_version: SCHEMA_VERSION,
+      sdk: { platform: SDK_PLATFORM, version: SDK_VERSION },
+      sent_at: clock.now(),
+      events
+    })
+    const log = (...args: unknown[]) => this.log(...args)
+    this._t_queue = new EventQueue({
+      ...config,
+      kv,
+      clearKey: prefix + 'pending',
+      unloadBudget: deps.unloadBudget,
+      envelopeBytes: () => byteLength(stringify(payload([]))),
       store: deps.queueStore,
-      capacity: this.options.queueCapacity,
-      maxAge: this.options.queueMaxAge,
-      batchSize: this.options.batchSize,
-      flushInterval: this.options.flushInterval,
-      maxBatchSize: this.options.maxBatchSize,
-      retryBaseDelay: this.options.retryBaseDelay,
-      retryMaxDelay: this.options.retryMaxDelay,
-      now: () => this.clock.now(),
-      canSend: () => !this.disabled,
-      send: (events, opts) => this.sendBatch(events, opts),
-      onDrop: (n, reason) => this.log(`dropped ${n} events (${reason})`),
-      log: (...a) => this.log(...a)
+      capacity: config.queueCapacity,
+      maxAge: config.queueMaxAge,
+      now: () => clock.now(),
+      canSend: () => !this._t_disabled,
+      send: (events, opts) => deps.transport.sendDetailed(payload(events), {
+        ...opts,
+        teardowns: this._t_teardowns,
+        requestTimeout: config.requestTimeout
+      }),
+      onDrop: log,
+      log
     })
 
-    this.activate()
+    this._t_unlisten = deps.consent?.listen(() => this._t_deactivate(this._t_consented))
+    this._t_activate()
+  }
+
+  captureContext(): TrackContext {
+    return { lifecycleGen: this._t_life, identityGen: this._t_account, sessionId: this.peekSessionId() }
+  }
+
+  isLifecycleCurrent(gen: number): boolean {
+    return this.isEnabled() && gen === this._t_life
+  }
+
+  isContextCurrent(ctx: TrackContext): boolean {
+    return this.isLifecycleCurrent(ctx.lifecycleGen) && ctx.identityGen === this._t_account &&
+      ctx.sessionId === this.peekSessionId()
   }
 
   /**
-   * 采集自定义事件；返回 event_id（被采样/停用时返回 null）。
+   * 采集自定义事件。异步钩子返回前仅分配候选 ID，决定保留后才入队。
    * opts.eventId 预生成事件 id：api-monitor 需要先把 body_ref 写进 props，再用同一 id 关联 body 上传
    */
-  track(event: string, props?: Props, opts?: { eventId?: string }): string | null {
-    if (!this.canTrack()) return null
-    const ev = this.applyBeforeSend(this.buildEvent(event, props, opts?.eventId))
-    if (!ev) return null
-    this.queue.add(ev)
-    // $error 钩子：error 插件、vue errorHandler、手动 track 统一在此出口通知（replay 出错强传）
-    if (event === '$error') this.notifyError(ev.props)
-    return ev.event_id
+  track(event: string, props?: Props, opts?: SubmitOptions): string | null {
+    return this._t_submit(event, props, opts) as string | null
+  }
+
+  /** 返回已通过钩子并实际入队的结果。候选 ID 不代表接受。 */
+  async trackWithReceipt(event: string, props?: Props, opts?: SubmitOptions): Promise<boolean> {
+    return !!(await this._t_submit(event, props, opts, true))
+  }
+
+  private _t_submit(event: string, props?: Props, opts?: SubmitOptions, receipt?: boolean) {
+    // 同步结果立即返回；只有异步钩子或轮换时的锁等待才需要登记。
+    const options = this.options
+    const pending = this._t_pending
+    if (!this.isEnabled() || pending.size >= options.maxPendingBeforeSend!) return null
+    const gen = this._t_life
+    const account = this._t_account
+    const valid = () => this.isLifecycleCurrent(gen) && account === this._t_account
+    const id = opts?.eventId ?? uuid()
+    const deps = this._t_deps
+    const now = deps.clock.now()
+    const lock = deps.withSessionLock
+    const run = () => {
+      if (!valid()) return null
+      const session = this._t_touchSession(now)
+      if (!valid()) return null
+      const ev = this._t_makeEvent(event, props, session, now, id)
+      const enqueue = (out?: BeforeSendResult) => {
+        if (out === null || out === false || !valid()) return null
+        const value = out?.props
+        if (value && typeof value === 'object' && !Array.isArray(value)) ev.props = sanitizeProps(value)
+        if (opts?.context && !this.isContextCurrent(opts.context)) return null
+        if (!valid() || !this._t_queue.add(ev)) return null
+        if (event === '$error' && session === this._t_sessionId) notify(this._t_errors, ev.props)
+        return id
+      }
+      const failed = options.beforeSendOnError === 'keep' ? undefined : false
+      const out = attempt(() => options.beforeSend?.({ ...ev, props: { ...ev.props } }), failed)
+      if (!out || typeof out !== 'object' || !('then' in out)) return enqueue(out)
+      const hook = Promise.resolve(out).catch(() => failed)
+      return valid() ? bounded(() => hook, options.beforeSendTimeoutMs!, this._t_teardowns).then(enqueue) : null
+    }
+    // 在锁或钩子同步重入之前占位。异步时交给下方的 task 继续持有名额。
+    pending.add(run)
+    try {
+      let value: ReturnType<typeof run> = null
+      const result = lock && !this._t_session.current(now)
+        ? Promise.resolve(lock(() => { value = run() }, this._t_teardowns!)).then(() => value)
+        : run()
+      if (!result || typeof result === 'string') return result
+      const task = result.catch(() => null).finally(() => pending.delete(task))
+      pending.add(task)
+      return receipt ? task : id
+    } catch {
+      this.log('serialization')
+      return null
+    } finally {
+      pending.delete(run)
+    }
   }
 
   /** 登录绑定：$identify 事件 props 携带 user_id（服务端约定），是否落映射由服务端按 token 裁定 */
   identify(userId: string | number): void {
-    if (!this.canTrack()) return
-    this.identity.identify(userId)
-    const ev = this.applyBeforeSend(this.buildEvent('$identify', { user_id: userId }))
-    if (ev) this.queue.add(ev)
+    if (!this.isEnabled()) return
+    this._t_account++
+    this._t_identity.identify(userId)
+    this.track('$identify', { user_id: userId })
   }
 
   /** 登出/切换账号：清空登录身份、更换 anonymous_id、轮换会话 */
   reset(): void {
-    this.identity.reset()
-    // 上一名用户的地理超属性必须清掉：否则换人后 $session_start 与后续事件还挂着旧坐标（约 11 米精度）
-    this.unregisterSuperProperty('geo_lon')
-    this.unregisterSuperProperty('geo_lat')
-    this.unregisterSuperProperty('geo_acc')
-    // SessionManager 每次 touch 都读 KV；清除共享会话即可使其他标签页一并轮换。
-    this.kv.removeItem(`${this.prefix}:session`)
-    this.sampled = this.sample()
+    this._t_account++
+    this._t_timers.clear()
+    // 未授权时只重置内存，再次启用后才持久化新身份并清除旧会话。
+    this._t_logout = this._t_disabled
+    this._t_identity.reset(!this._t_logout)
+    if (!this._t_logout) this._t_clearSession()
+    this._t_sample()
     // 会话失效通知（此时新会话尚未创建，listeners 收到 null）
-    this.notifySessionChange(null)
+    this._t_bindSession(null)
+  }
+
+  private _t_clearSession(): void {
+    this._t_flag('session')
+    this._t_logout = false
   }
 
   /**
@@ -202,8 +305,8 @@ export class TrackClient {
       method: (p.method ?? 'GET').toUpperCase(),
       status: p.status ?? 0,
       duration_ms: p.durationMs,
-      biz_code: p.bizCode === undefined ? undefined : String(p.bizCode),
-      error_message: p.message === undefined ? undefined : truncate(String(p.message), 512),
+      biz_code: p.bizCode?.toString(),
+      error_message: p.message === undefined ? undefined : truncate('' + p.message, 512),
       success: false,
       source: 'manual'
     })
@@ -216,167 +319,157 @@ export class TrackClient {
 
   /** 接入自检（结构化报告，不发送用户数据、不入事件队列）；ping 项会真实请求一次 /track/config */
   selfCheck(): Promise<SelfCheckReport> {
-    if (!this.selfCheckRunner)
-      return Promise.reject(new Error('[track] selfCheck unavailable: inject deps.selfCheck'))
-    return this.selfCheckRunner(
+    const deps = this._t_deps
+    const replay = this.replay
+    return deps.selfCheck?.(
       {
         options: this.options,
-        disabled: this.disabled,
-        dnt: this.dnt,
-        gpc: this.gpc,
-        optedOut: this.optedOut,
-        consented: this.consented,
-        sampled: this.sampled,
-        queueSize: this.queue.size,
-        replayLoaded: this.replay !== null,
-        replayTextMasked: this.replay?.textMasked ?? false,
-        replayInputsMasked: this.replay?.inputsMasked ?? false,
-        pluginNames: this.options.plugins.map((p) => p.name)
+        disabled: this._t_disabled,
+        dnt: this._t_dnt,
+        gpc: this._t_gpc,
+        optedOut: this._t_optedOut,
+        consented: this.hasConsent(),
+        sampled: this._t_sampled,
+        queueSize: this.queueSize,
+        replayLoaded: !!replay,
+        replayTextMasked: !!replay?.textMasked,
+        replayInputsMasked: !!replay?.inputsMasked,
+        pluginNames: this.options.plugins.map(p => p.name)
       },
-      this.ping,
-      this.clock.now(),
+      deps.ping,
+      deps.clock.now(),
       SDK_VERSION
-    )
+    ) ?? Promise.reject(new Error('deps.selfCheck'))
   }
 
   /** timeEvent：开始计时，track 同名事件时自动带 duration_ms */
   timeEvent(name: string): void {
-    this.timeEvents.start(name)
+    if (this.isEnabled()) this._t_timers.start(name)
   }
 
   cancelTimeEvent(name: string): void {
-    this.timeEvents.cancel(name)
+    this._t_timers.cancel(name)
   }
 
   registerSuperProperties(props: Props): void {
-    Object.assign(this.superProps, props)
+    Object.assign(this._t_props, props)
   }
 
   unregisterSuperProperty(key: string): void {
-    delete this.superProps[key]
+    delete this._t_props[key]
   }
 
   flush(): Promise<boolean> {
-    return this.queue.flush()
+    const pending = this._t_pending
+    if (!pending.size) return this._t_queue.flush()
+    return Promise.all(pending).then(() => pending === this._t_pending && this._t_queue.flush())
+  }
+
+  recover(): Promise<boolean> {
+    return this._t_queue.recover()
   }
 
   flushBeacon(): Promise<boolean> {
-    return this.queue.flushBeacon()
+    return this._t_queue.flushBeacon()
   }
 
   optOut(): void {
-    this.optedOut = true
-    try {
-      if (this.options.requireConsent) {
-        this.consented = false
-        this.kv.removeItem(`${this.prefix}:${CONSENT_SUFFIX}`)
-      }
-      this.kv.setItem(`${this.prefix}:${OPTOUT_SUFFIX}`, '1')
-    } catch {
-      // 存储失败仅影响持久化
-    }
-    this.deactivate()
-    void this.queue.clearAll()
+    this._t_setConsent(false)
   }
 
   optIn(): void {
-    this.allow(this.options.requireConsent)
+    this._t_setConsent(true)
   }
 
-  /** PIPL 同意授权：解除 requireConsent 门控并持久化授权态，随后启动队列、插件与远端配置 */
   grantConsent(): void {
-    this.allow(true)
+    this._t_setConsent(true, true)
   }
 
-  private allow(persist: boolean): void {
-    this.optedOut = false
-    this.consented = true
-    this.kv.removeItem(`${this.prefix}:${OPTOUT_SUFFIX}`)
-    if (persist) {
-      try {
-        this.kv.setItem(`${this.prefix}:${CONSENT_SUFFIX}`, '1')
-      } catch {
-        // 存储失败仅影响持久化
-      }
-    }
-    this.activate()
+  private _t_setConsent(allow: boolean, persist = this.options.requireConsent): void {
+    if (allow) this.hasConsent()
+    else this._t_optedOut = true
+    this._t_flag('optout', !allow)
+    if (persist) this._t_flag('consent', allow)
+    this._t_deps.consent?.change(allow)
+    if (allow) {
+      this._t_life++
+      this._t_optedOut = false
+      this._t_consented = true
+      this._t_activate()
+    } else this._t_deactivate(true)
   }
 
   hasConsent(): boolean {
-    return this.consented && !this.optedOut
+    if (this._t_unlisten && !this._t_optedOut && this._t_deps.consent?.revoked()) this._t_deactivate(this._t_consented)
+    return this._t_consented && !this._t_optedOut
   }
 
   isOptedOut(): boolean {
-    return this.optedOut
+    return this._t_optedOut
   }
 
   getDistinctId(): string {
-    return this.identity.distinctId
+    return this._t_identity.distinctId
   }
 
   getUserId(): string | number | null {
-    return this.identity.userId
+    return this._t_identity.userId
   }
 
+  /** 采集关闭时不创建或续期会话，返回空串。 */
   getSessionId(): string {
-    const { id } = this.session.touch(this.clock.now()).session
-    this.notifySessionChange(id)
-    return id
+    return this.isEnabled() ? this._t_touchSession() : ''
   }
 
   /** 只读当前会话 id（不续期不创建；无会话返回 null）。回放插件启动时首绑用，避免人为续期 */
   peekSessionId(): string | null {
-    return this.session.current()?.id ?? null
+    return this._t_disabled ? null : this._t_session.current(this._t_deps.clock.now())?.id ?? null
   }
 
   /** 会话开始/轮换通知新 id、重置通知 null（replay 重置缓冲与 seq 用） */
   onSessionChange(listener: (sessionId: string | null) => void): () => void {
-    this.sessionListeners.add(listener)
-    return () => this.sessionListeners.delete(listener)
+    return subscribe(this._t_sessions, listener)
   }
 
   /** $error 钩子：会话内出现错误时通知（replay 无视采样强制上传） */
   onError(listener: (props: Props) => void): () => void {
-    this.errorListeners.add(listener)
-    return () => this.errorListeners.delete(listener)
+    return subscribe(this._t_errors, listener)
   }
 
   isEnabled(): boolean {
-    return this.canTrack()
+    return !this._t_disabled && this._t_sampled
   }
 
   /** vue-router 集成：提供路由模板（route_path）来源 */
   setRoutePathProvider(provider: (() => string | undefined) | null): void {
-    this.routePathProvider = provider
+    this._t_routePath = provider
   }
 
   getRoutePath(): string | undefined {
-    return this.routePathProvider?.()
+    return attempt(() => this._t_routePath?.())
   }
 
   /** 手动路由模式（vue-router afterEach 驱动） */
   onRouteChange(listener: (info: RouteInfo) => void): () => void {
-    this.routeListeners.add(listener)
-    return () => this.routeListeners.delete(listener)
+    return subscribe(this._t_routes, listener)
   }
 
   notifyRouteChange(info: RouteInfo): void {
-    for (const fn of [...this.routeListeners]) fn(info)
+    notify(this._t_routes, info)
   }
 
   /** 曝光插件注册观察委托；v-track:exposure 走此通道 */
   setExposureDelegate(fn: ((el: Element, params: ExposureParams) => void) | null): void {
-    this.exposureDelegate = fn
+    this._t_expose = fn
   }
 
   trackExposure(el: Element, params: ExposureParams): void {
-    if (!this.canTrack()) return
-    if (this.exposureDelegate) this.exposureDelegate(el, params)
-    else this.log('exposure 插件未启用，trackExposure 忽略')
+    if (!this.isEnabled()) return
+    attempt(() => this._t_expose?.(el, params))
   }
 
   get queueSize(): number {
-    return this.queue.size
+    return this._t_queue.size
   }
 
   log(...args: unknown[]): void {
@@ -384,136 +477,104 @@ export class TrackClient {
   }
 
   destroy(): void {
-    this.locallyEnabled = false
-    this.deactivate()
-    this.routeListeners.clear()
-    this.exposureDelegate = null
+    this._t_local = false
+    this._t_unlisten?.()
+    this._t_unlisten = undefined
+    this._t_deactivate()
+    for (const listeners of [this._t_routes, this._t_sessions, this._t_errors]) listeners.clear()
+    this._t_routePath = this._t_expose = null
   }
 
   // ---------------------------------------------------------------- internal
 
-  private get locallyDisabled(): boolean {
-    return !this.locallyEnabled || this.dnt || this.gpc || !this.hasConsent()
+  private get _t_blocked(): boolean {
+    return !this._t_local || !this.hasConsent()
   }
 
-  private get disabled(): boolean {
-    return this.locallyDisabled || !this.options.enabled
+  private get _t_disabled(): boolean {
+    return this._t_blocked || !this.options.enabled
   }
 
-  private activate(refresh = true): void {
-    if (this.started || this.locallyDisabled) return
-    this.started = true
-    if (!this.options.enabled) {
-      if (this.options.fetchRemoteConfig) {
-        this.teardowns.push(
-          this.remoteConfig.refresh((cfg) => {
-            this.options.enabled = true
-            this.remoteConfig.applyTo(this.options, cfg)
-            this.sampled = this.sample()
-            this.started = false
-            this.activate(false)
-          })
-        )
+  private _t_activate(refresh = true): void {
+    if (this._t_teardowns || this._t_blocked) return
+    const options = this.options
+    const stops = this._t_teardowns = new Set<() => void>()
+    const install = (setup: () => void | (() => void)) => {
+      const stop = attempt(setup)
+      const current = stops === this._t_teardowns
+      if (typeof stop === 'function') current ? stops.add(stop) : attempt(stop)
+      return current
+    }
+    if (options.enabled) {
+      if (this._t_logout) this._t_clearSession()
+      this._t_identity.enablePersist()
+      void this._t_queue.start()
+      const ctx: PluginContext = { client: this, options, log: this.log.bind(this) }
+      for (const plugin of options.plugins) {
+        if (this._t_disabled || !install(() => plugin.setup(ctx))) return
       }
-      return
+      if (this._t_disabled || !install(() => this._t_deps.bindLifecycle?.(this))) return
     }
-    this.identity.enablePersist()
-    void this.queue.start()
-    const ctx: PluginContext = {
-      client: this,
-      options: this.options,
-      log: (...a) => this.log(...a)
+    if (refresh && options.fetchRemoteConfig) {
+      install(() => this._t_config.refresh(options.enabled ? undefined : (cfg) => {
+        options.enabled = true
+        this._t_config.applyTo(options, cfg)
+        this._t_sample()
+        this._t_teardowns = undefined
+        this._t_activate(false)
+      }, () => !this._t_blocked))
     }
-    for (const plugin of this.options.plugins) {
-      try {
-        const teardown = plugin.setup(ctx)
-        if (typeof teardown === 'function') this.teardowns.push(teardown)
-      } catch (err) {
-        this.log(`plugin ${plugin.name} setup failed`, err)
-      }
-    }
-    if (this.disabled) return
-    if (this.bindLifecycle) this.teardowns.push(this.bindLifecycle(this))
-    if (refresh && this.options.fetchRemoteConfig) this.teardowns.push(this.remoteConfig.refresh())
   }
 
-  private deactivate(): void {
-    for (const fn of this.teardowns.splice(0)) {
-      try {
-        fn()
-      } catch {
-        // teardown 失败忽略
-      }
+  private _t_deactivate(clear?: boolean): void {
+    this._t_life++
+    this._t_timers.clear()
+    this._t_pending = new Set()
+    this._t_queue.destroy()
+    if (clear != null) this._t_optedOut = true
+    if (clear) void this._t_queue.clearAll()
+    const stops = this._t_teardowns
+    this._t_teardowns = undefined
+    if (stops) notify(stops, undefined)
+  }
+
+  private _t_sample(): void {
+    const o = this.options
+    this._t_sampled = isSampled(o.appKey + ':' + this.getDistinctId(), o.sampleRate)
+  }
+
+  private _t_bindSession(sessionId: string | null, start?: number): void {
+    if (sessionId && this._t_sessionId === sessionId) return
+    if (!sessionId || this._t_sessionId) {
+      const props = this._t_props
+      delete props.geo_lon
+      delete props.geo_lat
+      delete props.geo_acc
     }
-    this.queue.destroy()
-    this.started = false
+    // 先清旧会话的坐标，再创建新事件。监听器可能同步打点，必须最后通知。
+    if (sessionId && start !== undefined)
+      this._t_queue.add(this._t_makeEvent('$session_start', undefined, sessionId, start))
+    this._t_sessionId = sessionId
+    notify(this._t_sessions, sessionId)
   }
 
-  private sample(): boolean {
-    return isSampled(`${this.options.appKey}:${this.identity.distinctId}`, this.options.sampleRate)
-  }
-
-  private canTrack(): boolean {
-    return !this.disabled && this.sampled
-  }
-
-  /**
-   * beforeSend 钩子：返回 null/false 丢弃；返回对象只合并其 props（身份字段不可改）；
-   * 抛错按 beforeSendOnError 处理（默认丢弃，fail-closed）
-   */
-  private applyBeforeSend(ev: TrackEvent): TrackEvent | null {
-    const hook = this.options.beforeSend
-    if (!hook) return ev
-    let out: TrackEvent | null | false | undefined
+  private _t_touchSession(now = this._t_deps.clock.now()): string {
     try {
-      // 钩子拿副本：就地改 props 后抛错也不会污染 keep 模式下发出的原事件
-      out = hook({ ...ev, props: { ...ev.props } })
-    } catch (err) {
-      this.log('beforeSend threw', err)
-      return this.options.beforeSendOnError === 'keep' ? ev : null
+      const { session, isNew, expired } = this._t_session.touch(now)
+
+      // 会话轮换：先发旧会话 $session_end（ts 取旧会话最后活动时刻），再发新会话 $session_start
+      if (expired) {
+        const end = expired.lastActivity
+        this._t_queue.add(this._t_makeEvent('$session_end', { duration_ms: end - expired.startAt }, expired.id, end))
+      }
+      this._t_bindSession(session.id, isNew ? now : undefined)
+      return session.id
+    } catch {
+      return ''
     }
-    if (out === null || out === false) return null
-    if (!out || typeof out !== 'object') return ev
-    const props = out.props
-    if (!props || typeof props !== 'object' || Array.isArray(props)) return ev
-    return { ...ev, props: sanitizeProps(props as Props) }
   }
 
-  private notifySessionChange(sessionId: string | null): void {
-    if (this.boundSession === sessionId) return
-    this.boundSession = sessionId
-    for (const fn of [...this.sessionListeners]) fn(sessionId)
-  }
-
-  private notifyError(props: Props): void {
-    for (const fn of [...this.errorListeners]) fn(props)
-  }
-
-  private buildEvent(event: string, props?: Props, eventId?: string): TrackEvent {
-    const now = this.clock.now()
-    const { session, isNew, expired } = this.session.touch(now)
-
-    // 会话轮换：先发旧会话 $session_end（ts 取旧会话最后活动时刻），再发新会话 $session_start
-    if (expired) {
-      this.queue.add(
-        this.makeEvent(
-          '$session_end',
-          { duration_ms: expired.lastActivity - expired.startAt },
-          expired.id,
-          expired.lastActivity
-        )
-      )
-    }
-    if (isNew) {
-      this.queue.add(this.makeEvent('$session_start', undefined, session.id, now))
-    }
-    // 其他标签页可能已经创建或轮换共享会话，此时 isNew 为 false。
-    this.notifySessionChange(session.id)
-
-    return this.makeEvent(event, props, session.id, now, eventId)
-  }
-
-  private makeEvent(
+  private _t_makeEvent(
     event: string,
     props: Props | undefined,
     sessionId: string,
@@ -521,40 +582,22 @@ export class TrackClient {
     eventId?: string
   ): TrackEvent {
     const merged: Props = {
-      ...this.commonProps(),
-      ...this.superProps,
+      route_path: this.getRoutePath() || undefined,
+      release: this.options.release || undefined,
+      ...attempt(() => this._t_deps.contextProvider?.()),
+      ...this._t_props,
       ...props
     }
-    const duration = this.timeEvents.consume(event)
+    const duration = this._t_timers.consume(event)
     if (duration !== null && merged.duration_ms === undefined) merged.duration_ms = duration
     return {
       event_id: eventId ?? uuid(),
       event,
       ts,
-      distinct_id: this.identity.distinctId,
-      user_id: this.identity.userId,
+      distinct_id: this.getDistinctId(),
+      user_id: this.getUserId(),
       session_id: sessionId,
       props: sanitizeProps(merged)
     }
-  }
-
-  private commonProps(): Props {
-    const base = this.contextProvider?.() ?? {}
-    const routePath = this.getRoutePath()
-    if (routePath && base.route_path === undefined) base.route_path = routePath
-    if (this.options.release && base.release === undefined) base.release = this.options.release
-    return base
-  }
-
-  private sendBatch(events: TrackEvent[], opts: { preferBeacon: boolean; canSend: () => boolean }) {
-    if (!opts.canSend()) return Promise.resolve(false)
-    const payload: TrackPayload = {
-      app_key: this.options.appKey,
-      schema_version: SCHEMA_VERSION,
-      sdk: { platform: SDK_PLATFORM, version: SDK_VERSION },
-      sent_at: this.clock.now(),
-      events
-    }
-    return this.transport.sendDetailed(payload, opts)
   }
 }

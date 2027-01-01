@@ -1,5 +1,5 @@
 import type { KeyValueStore } from '../types'
-import { safeParse, uuid } from './utils'
+import { jsonSlot, uuid } from './utils'
 
 interface IdentityState {
   /** anonymous_id：crypto.randomUUID 持久化 */
@@ -13,55 +13,52 @@ interface IdentityState {
  * identify(user_id) 绑定（绑定落库由服务端按 token 裁定），reset() 换匿名身份。
  */
 export class IdentityManager {
-  private state: IdentityState
-  private canPersist: boolean
+  private _t_state!: IdentityState
+  private _t_canPersist: boolean
+
+  private _t_kv: ReturnType<typeof jsonSlot<IdentityState>>
 
   constructor(
-    private kv: KeyValueStore,
-    private storageKey: string,
+    kv: KeyValueStore,
+    storageKey: string,
     shouldPersist = true
   ) {
-    this.canPersist = shouldPersist
-    const saved = safeParse<IdentityState>(kv.getItem(storageKey))
-    if (saved?.a) {
-      this.state = { a: saved.a, u: saved.u ?? null }
-    } else {
-      this.state = { a: uuid(), u: null }
-      if (this.canPersist) this.persist()
-    }
+    this._t_kv = jsonSlot(kv, storageKey)
+    this._t_canPersist = shouldPersist
+    const saved = this._t_kv()
+    if (!saved?.a) this.reset()
+    else this._t_state = { a: saved.a, u: saved.u ?? null }
   }
 
   /** 延迟启用持久化（consent 授权 / optIn 后落盘，此前零写入） */
   enablePersist(): void {
-    if (this.canPersist) return
-    this.canPersist = true
-    this.persist()
+    if (!this._t_canPersist) {
+      this._t_canPersist = true
+      this._t_persist()
+    }
   }
 
   get distinctId(): string {
-    return this.state.a
+    return this._t_state.a
   }
 
   get userId(): string | number | null {
-    return this.state.u
+    return this._t_state.u
   }
 
   identify(userId: string | number): void {
-    this.state.u = userId
-    if (this.canPersist) this.persist()
+    this._t_state.u = userId
+    this._t_persist()
   }
 
   /** 登出/切换账号：清空登录身份并更换 anonymous_id，避免串号 */
-  reset(): void {
-    this.state = { a: uuid(), u: null }
-    if (this.canPersist) this.persist()
+  reset(persist = true): void {
+    this._t_state = { a: uuid(), u: null }
+    this._t_canPersist &&= persist
+    this._t_persist()
   }
 
-  private persist(): void {
-    try {
-      this.kv.setItem(this.storageKey, JSON.stringify(this.state))
-    } catch {
-      // 隐私模式等写失败场景：身份退化为本次内存态
-    }
+  private _t_persist(): void {
+    if (this._t_canPersist) this._t_kv(this._t_state)
   }
 }

@@ -1,9 +1,8 @@
 import type { PluginContext, Props, TrackPlugin } from '../../types'
-import { CUSTOM_EVENT_NAME_RE, truncate } from '../../core/utils'
+import { attempt, bounded, CUSTOM_EVENT_NAME_RE, requestTimeout, truncate } from '../../core/utils'
 import { generateSelector, matchesRule } from './selector'
+import { createIsMasked, elementText } from '../element-text'
 
-/** 与 autocapture 同口径的硬屏蔽：password + 显式 mask 标记，叠加本地/远端 maskSelectors */
-const ALWAYS_MASK = 'input[type="password"], [data-track-mask]'
 /** inspect 激活参数（令牌值由管理端 token 接口签发，30min 有效） */
 const INSPECT_PARAM = '__mst_inspect'
 /** inspect UI 统一标记：自身事件过滤 + teardown 整体拆除 */
@@ -13,9 +12,10 @@ const Z_INDEX = '2147483646'
 const DRAFT_PATH = '/track/visual/draft'
 
 /** 服务端失败说明可以直接给圈选的人看；异常原文、内部字段名和过长句子不展示 */
-async function draftFailMessage(res: Response): Promise<string> {
+async function draftFailMessage(res: Response, current: () => boolean): Promise<string> {
   try {
     const data = (await res.json()) as { msg?: unknown }
+    if (!current()) return ''
     const msg = typeof data.msg === 'string' ? data.msg.trim() : ''
     if (!msg || msg.length > 120) return ''
     if (/Exception|SQLException|\btoken\b/i.test(msg)) return ''
@@ -60,10 +60,10 @@ function setupRules(ctx: PluginContext): void | (() => void) {
     const routePath = client.getRoutePath() ?? null
     const fired = new Set<string>()
     for (const rule of rules) {
-      if (fired.has(rule.event) || !matchesRule(target, rule, routePath)) continue
+      if (fired.has(rule.event) || !matchesRule(target, rule, routePath, isMasked)) continue
       fired.add(rule.event)
       const props: Props = { vs_selector: truncate(rule.selector, 512) }
-      const text = elementText(target)
+      const text = elementText(target, isMasked)
       if (text) props.element_text = text
       client.track(rule.event, props)
     }
@@ -91,6 +91,7 @@ interface Selection {
  */
 function setupInspect(ctx: PluginContext, token: string): () => void {
   const { client, options, log } = ctx
+  const requests = new Set<() => void>()
   const doc = document
   const isMasked = createIsMasked(options.maskSelectors)
 
@@ -176,18 +177,25 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
   }
 
   /** 独立通道提交草稿（不进事件队列/不上 IDB，防采样丢失+防污染统计）；失败重试 1 次。空串表示成功 */
-  const postDraft = async (body: Record<string, unknown>): Promise<string> => {
+  const postDraft = async (body: Record<string, unknown>, canSend: () => boolean): Promise<string> => {
     let failMsg = ''
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let i = 0; i < 2 && canSend(); i++) {
       try {
-        const res = await window.fetch(`${options.endpoint}${DRAFT_PATH}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-          keepalive: true
-        })
-        if (res.ok) return ''
-        const msg = await draftFailMessage(res)
+        const controller = globalThis.AbortController && new AbortController()
+        const current = () => canSend() && !controller?.signal.aborted
+        const msg = await bounded(async () => {
+          if (!current()) return ''
+          const res = await window.fetch(`${options.endpoint}${DRAFT_PATH}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            keepalive: true,
+            signal: controller?.signal
+          })
+          if (!current() || res.ok) return ''
+          return (await draftFailMessage(res, current)) || null
+        }, requestTimeout(options.requestTimeout), requests, () => controller?.abort())
+        if (!canSend() || msg === '') return ''
         if (msg) failMsg = msg
       } catch {
         // 网络失败进入重试。已经拿到的说明留着，避免下一次失败把句子冲掉
@@ -197,7 +205,10 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
   }
 
   const submit = async (): Promise<void> => {
-    if (!selected || submitting || !validate()) return
+    if (tornDown || !selected || submitting || !validate()) return
+    const { lifecycleGen } = client.captureContext()
+    const canSend = () => !tornDown && client.isLifecycleCurrent(lifecycleGen)
+    if (!canSend()) return
     submitting = true
     submitBtn.disabled = true
     const body = {
@@ -208,8 +219,9 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
       match_text: selected.text ? truncate(selected.text, 128) : null,
       page_url: window.location.pathname
     }
-    const fail = await postDraft(body)
+    const fail = await postDraft(body, canSend)
     submitting = false
+    if (!canSend()) return
     if (!fail) {
       showToast('已提交圈选草稿')
       selected = null
@@ -253,7 +265,7 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
       showToast('无法为该元素生成选择器，请重选')
       return
     }
-    selected = { el: target, selector, text: elementText(target, 128) }
+    selected = { el: target, selector, text: elementText(target, isMasked, 128) }
     openPanel()
   }
 
@@ -269,6 +281,7 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
   function teardown(): void {
     if (tornDown) return
     tornDown = true
+    requests.forEach(attempt)
     doc.removeEventListener('mouseover', onMouseOver, { capture: true })
     doc.removeEventListener('click', onClick, true)
     doc.removeEventListener('keydown', onKeyDown, { capture: true })
@@ -292,7 +305,7 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
   }
 
   input.addEventListener('input', validate)
-  submitBtn.addEventListener('click', () => void submit())
+  submitBtn.addEventListener('click', () => void submit().catch(() => {}))
   reselectBtn.addEventListener('click', () => {
     selected = null
     panel.style.display = 'none'
@@ -305,27 +318,6 @@ function setupInspect(ctx: PluginContext, token: string): () => void {
   doc.addEventListener('keydown', onKeyDown, { capture: true })
 
   return teardown
-}
-
-// ---------------------------------------------------------------- 共用
-
-function createIsMasked(maskSelectors: string[]): (el: Element) => boolean {
-  // 固定屏蔽单独判，自定义选择器逐条判，任一非法选择器不影响其余规则（含密码框）
-  const safeClosest = (el: Element, selector: string): boolean => {
-    try {
-      return !!el.closest(selector)
-    } catch {
-      return false
-    }
-  }
-  return (el: Element): boolean =>
-    safeClosest(el, ALWAYS_MASK) || maskSelectors.some((sel) => safeClosest(el, sel))
-}
-
-/** element_text 口径照 autocapture：表单字段不取文本，trim + 截断（正常模式 64 / 草稿 128） */
-function elementText(el: Element, max = 64): string {
-  if (/^(input|textarea|select)$/i.test(el.tagName)) return ''
-  return truncate((el.textContent ?? '').trim(), max)
 }
 
 export { generateSelector, matchesRule } from './selector'

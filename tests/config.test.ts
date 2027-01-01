@@ -10,6 +10,11 @@ afterEach(() => {
 
 const CONFIG_KEY = 'mst:test-app:config'
 
+it('缺少任一必填项时同时提示 appKey 和 endpoint', () => {
+  expect(() => resolveOptions({ appKey: '', endpoint: 'https://api.example.test' })).toThrow(/appKey.*endpoint/)
+  expect(() => resolveOptions({ appKey: 'v1', endpoint: '' })).toThrow(/appKey.*endpoint/)
+})
+
 it('合并默认配置保留显式 0、false 和空字符串，各实例独立持有遮罩列表', () => {
   const input = {
     appKey: 'defaults',
@@ -179,4 +184,13 @@ describe('配置下发（下次启动生效）', () => {
     const t2 = createTestClient({}, { kv: t.kv })
     expect(t2.client.options.geoEnabled).toBe(true)
   })
+})
+
+it('异步钩子非法限制回归有限默认值，保留显式本地开关和零值', () => {
+  const config = resolveOptions({
+    appKey: 'app-1', endpoint: 'https://api.example.test', beforeSendTimeoutMs: Infinity,
+    maxPendingBeforeSend: 0, geoEnabled: false, apiBodyMaxBytes: 0, release: ''
+  })
+  expect(config).toMatchObject({ beforeSendTimeoutMs: 5000, maxPendingBeforeSend: 200,
+    geoEnabled: false, apiBodyMaxBytes: 0, release: '' })
 })

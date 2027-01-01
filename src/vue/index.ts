@@ -2,7 +2,7 @@ import type { App, InjectionKey } from 'vue'
 import type { TrackClient } from '../core/client'
 import { createTracker, defaultPlugins } from '../index'
 import { fingerprintOf } from '../plugins/error'
-import { pageviewPlugin, type PageviewPluginOptions } from '../plugins/pageview'
+import { pageviewPlugin } from '../plugins/pageview'
 import { pageleavePlugin } from '../plugins/pageleave'
 import { autocapturePlugin } from '../plugins/autocapture'
 import { exposurePlugin } from '../plugins/exposure'
@@ -21,6 +21,7 @@ export interface RouteLike {
 
 export interface RouterLike {
   currentRoute: { value: RouteLike }
+  options?: { history?: { readonly location: string } }
   afterEach(hook: (to: RouteLike, from: RouteLike) => void): void
 }
 
@@ -40,11 +41,25 @@ function routePathOf(route: RouteLike | undefined): string | undefined {
   return route.path
 }
 
+function routeInfo(route: RouteLike) {
+  return {
+    url_path: route.path,
+    route_path: routePathOf(route),
+    title: typeof document === 'undefined' ? undefined : document.title
+  }
+}
+
 function buildPlugins(router: RouterLike | undefined): TrackPlugin[] {
   if (!router) return defaultPlugins()
-  const pageviewOpts: PageviewPluginOptions = { manual: true }
+  const initialRoute = () => {
+    const route = router.currentRoute.value
+    // vue-router 首次导航完成前的 START_LOCATION 为未匹配的 /。
+    if (route.path !== '/' || route.matched?.length) return routeInfo(route)
+    const path = router.options?.history?.location.split(/[?#]/)[0]
+    return path ? { url_path: path, title: document.title } : undefined
+  }
   return [
-    pageviewPlugin(pageviewOpts),
+    pageviewPlugin({ manual: true, initialRoute }),
     pageleavePlugin(),
     autocapturePlugin(),
     exposurePlugin(),
@@ -96,13 +111,7 @@ export function install(app: App, options: VueTrackOptions): void {
 
   if (router) {
     client.setRoutePathProvider(() => routePathOf(router.currentRoute.value))
-    router.afterEach((to) => {
-      client.notifyRouteChange({
-        url_path: to.path,
-        route_path: routePathOf(to),
-        title: typeof document === 'undefined' ? undefined : document.title
-      })
-    })
+    router.afterEach((to) => client.notifyRouteChange(routeInfo(to)))
   }
 }
 
