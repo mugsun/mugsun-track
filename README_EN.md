@@ -9,14 +9,14 @@
 
   <h1>@mugsun/track-web</h1>
 
-  <p><strong>Lightweight, privacy-first Web Analytics, Error Tracking, Web Vitals &amp; Session Replay SDK in TypeScript — ~7.4 KB gzip core, lazy-loaded rrweb replay, Vue 3 plugin, zero third-party SaaS lock-in.</strong></p>
+  <p>Self-hosted TypeScript SDK for web analytics, errors, Web Vitals
+    and optional session replay.</p>
 
   <p>
     <a href="https://www.npmjs.com/package/@mugsun/track-web"><img src="https://img.shields.io/npm/v/%40mugsun/track-web?style=flat-square&logo=npm&logoColor=white&color=cb3837" alt="npm" /></a>
     <a href="https://github.com/mugsun/mugsun-track/releases/latest"><img src="https://img.shields.io/github/v/release/mugsun/mugsun-track?style=flat-square&color=1d84ff" alt="Release" /></a>
     <a href="https://github.com/mugsun/mugsun-track/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mugsun/mugsun-track/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
     <a href="https://github.com/mugsun/mugsun-track/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/mugsun/mugsun-track/security.yml?branch=main&style=flat-square&label=Security" alt="Security" /></a>
-    <img src="https://img.shields.io/badge/core-~7.4KB%20gzip-0ea5e9?style=flat-square" alt="core ~7.4KB gzip" />
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/mugsun/mugsun-track?style=flat-square&color=2ea44f" alt="License: MIT" /></a>
   </p>
 
@@ -25,7 +25,7 @@
     &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="https://mugsun.com/en/track/">Docs</a> ·
     <a href="https://demo.mugsun.com">Live Demo</a> ·
-    <a href="#30-second-quick-start">Quick Start</a> ·
+    <a href="#quick-start-in-3-lines">Quick Start</a> ·
     <a href="https://mugsun.com/en/track/plugins">Plugins</a> ·
     <a href="https://mugsun.com/en/track/privacy">Privacy</a> ·
     <a href="https://gitee.com/mugsun/mugsun-track">Gitee Mirror</a> ·
@@ -33,36 +33,35 @@
   </p>
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://mugsun.com/screenshots/track/track-replay-dark-en.png" />
-    <source media="(prefers-color-scheme: light)" srcset="https://mugsun.com/readme/track-replay-en.png" />
-    <img src="https://mugsun.com/readme/track-replay-en.png" alt="Session Replay in the Mugsun Admin Console" width="100%" />
-  </picture>
-</p>
+<a id="30-second-quick-start"></a>
 
-Every event, Web Vital, JavaScript exception, and replay chunk ships straight to your self-hosted [mugsun-boot](https://github.com/mugsun/mugsun-boot) backend and lands in a dedicated `mugsun_track` database — zero third-party SaaS telemetry.
+## Quick start in 3 lines
 
-## 30-Second Quick Start
+Run `pnpm add @mugsun/track-web@1.0.0`. Set `endpoint` to the base URL of
+your [mugsun-boot](https://github.com/mugsun/mugsun-boot) server and `appKey`
+to the public app ID from **Tracking → Integration**. Both are required.
 
-```bash
-pnpm add @mugsun/track-web
-```
+> **Consent** — Stable `v1.0.0` starts tracking by default at initialization.
+> If you need prior consent, call `createTracker` only after the user agrees.
 
 ```ts
 import { createTracker } from '@mugsun/track-web'
-
-const track = createTracker({
-  endpoint: 'https://your-host', // your mugsun-boot backend origin (no path suffix)
-  appKey: '<your-app-key>', // created under Tracking > Integration in the admin console
-  release: '1.0.0' // optional: app release version for filtering error issues
-})
-
-// Page views, clicks, element exposure, Web Vitals & JS errors are tracked automatically
-track.track('button_click', { sku: 'sku-1001' })
+const track = createTracker({ endpoint: 'https://example.test', appKey: 'v1' })
+track.track('demo_event')
 ```
 
-Link signed-in users and diagnose setup right in the browser console:
+On [`main` (unreleased)](./CHANGELOG.md#unreleased), you can also set
+`requireConsent: true` (default `false`). When the user agrees, call
+`track.grantConsent()` before sending your first event. Neither the option
+nor the method is available in `v1.0.0`.
+
+The example uses the **full browser entry** (20.16 KB gzip in `v1.0.0`).
+The **Core** entry (7.40 KB gzip) omits `createTracker`.
+
+## Integration options
+
+<details>
+<summary>Link a signed-in user and check connectivity</summary>
 
 ```ts
 track.identify(user.id) // after sign-in
@@ -73,15 +72,20 @@ const report = await track.selfCheck()
 console.table(report.items)
 ```
 
-### Vue 3 Integration
+</details>
+
+<a id="vue-3-integration"></a>
+
+<details>
+<summary>Vue 3 integration</summary>
 
 ```ts
 import MugsunTrack from '@mugsun/track-web/vue'
 
 app.use(router)
 app.use(MugsunTrack, {
-  endpoint: 'https://your-host',
-  appKey: '<your-app-key>',
+  endpoint: 'https://example.test',
+  appKey: 'v1',
   router,
   release: '1.0.0'
 })
@@ -91,25 +95,48 @@ Passing `router` automatically aggregates page views by route pattern (e.g. `/or
 
 ```vue
 <button v-track:click="'buy_click'">Buy Now</button>
-<div v-track:exposure="{ event: 'banner_view', props: { slot: 'hero' } }">Banner</div>
+<div v-track:exposure="{ event: 'banner_view', props: { slot: 'hero' } }">
+  Banner
+</div>
 ```
+
+</details>
 
 <details>
 <summary>Opt-in Session Replay (lazy-loaded rrweb) &amp; API Monitoring</summary>
 
+Passing `plugins` replaces the default list. Spread `defaultPlugins()` to keep
+all six defaults. This example registers the two optional plugins. Enable each
+feature separately in your app or in the admin console.
+
 ```ts
-import { createTracker, defaultPlugins, apiMonitorPlugin } from '@mugsun/track-web'
+import {
+  createTracker, defaultPlugins, apiMonitorPlugin
+} from '@mugsun/track-web'
 import { replayPlugin } from '@mugsun/track-web/replay'
 
 const track = createTracker({
-  endpoint: 'https://your-host',
-  appKey: '<your-app-key>',
+  endpoint: 'https://example.test',
+  appKey: 'v1',
   release: '1.0.0',
   plugins: [...defaultPlugins(), apiMonitorPlugin(), replayPlugin()]
 })
 ```
 
-`rrweb` is loaded via dynamic `import('rrweb')` only when replay is enabled for an active session, keeping initial bundles slim. Whenever a `$error` occurs, the in-memory ring buffer automatically force-uploads the pre-error session context.
+When enabled, replay loads `rrweb` dynamically and records into an in-memory
+ring buffer. Sampling controls upload. An `$error` event can trigger an upload
+even for a session outside the sample.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="https://mugsun.com/screenshots/track/track-replay-dark-en.png" />
+    <source media="(prefers-color-scheme: light)"
+      srcset="https://mugsun.com/readme/track-replay-en.png" />
+    <img src="https://mugsun.com/readme/track-replay-en.png"
+      alt="Session Replay in the Mugsun Admin Console" width="100%" />
+  </picture>
+</p>
 
 </details>
 
@@ -140,26 +167,62 @@ See the [Plugins Guide](https://mugsun.com/en/track/plugins) for registration de
 
 ## Subpath Exports & Gzip Size Budgets
 
-Published with `sideEffects: false`, dual ESM/CJS outputs, and full TypeScript declarations. Every build runs `scripts/report-size.mjs` to enforce hard gzip size ceilings and assert that `rrweb` is never bundled statically.
+The package ships ESM, CJS and TypeScript types with `sideEffects: false`.
+The table uses the `v1.0.0` report's KB labels (1,024 bytes per KB).
 
-| Subpath Export | Contents | Actual Gzip (ESM) | Build Gate |
-| --- | --- | ---: | --- |
-| `@mugsun/track-web/core` | Zero-DOM core (`TrackClient`, queue, session, sampler, URL scrubber) | **`7.40 KB`** | `<= 8 KB` hard gate |
-| `@mugsun/track-web/replay` | Session replay controller & chunk uploader (`rrweb` lazy-imported at runtime) | **`5.52 KB`** | `<= 6 KB` + external check |
-| `@mugsun/track-web/vue` | Vue 3 plugin, `v-track` directive, router pattern sync & `errorHandler` | **`14.69 KB`** | — |
-| `@mugsun/track-web` | Full browser entry (`createTracker` + non-replay plugins + IndexedDB/Beacon) | **`20.16 KB`** | — |
+| Entry | Contents | `v1.0.0` ESM gzip |
+| --- | --- | ---: |
+| `@mugsun/track-web` | Browser SDK with `createTracker` | **20.16 KB** |
+| `@mugsun/track-web/core` | DOM-free core, supply adapters | **7.40 KB** |
+| `@mugsun/track-web/replay` | Replay and upload, excluding `rrweb` | 5.52 KB |
+| `@mugsun/track-web/vue` | Plugin, directives and router support | 14.69 KB |
+
+On `main`, [the size check](./scripts/report-size.mjs) enforces a **Core target
+of ≤ 7.68 KB gzip** (7,680 bytes) and a hard limit of **8 KiB** (8,192 bytes)
+for both ESM and CJS. Exceeding the target already fails the build. The full
+browser entry has no size gate. Replay has a separate 6 KiB gzip limit in both
+formats, and the check looks for signs of bundled `rrweb`.
 
 ## Built-in Privacy, Reliability & Supply-Chain Security
 
-| Layer | Default Protection & Guarantee |
+| Feature | Behavior |
 | --- | --- |
-| **Consent & Browser Signals** | Respects `Do Not Track` by default (`respectDnt: true`) with optional `Global Privacy Control` (`respectGpc`) and PIPL pre-consent gating (`requireConsent: true` + `grantConsent()`); `optOut()` stops tracking immediately, tears down active plugins, and clears pending queues and replay chunks, while `optIn()` resumes collection. |
+| **Browser signals** | Honors DNT by default. Set `respectGpc: true` for GPC. |
+| **Withdrawal** | Call `track.optOut()` when the user withdraws consent. |
+| **Renewal** | Call `track.optIn()` when the user agrees again. |
 | **Replay Masking Defaults** | Replay is off by default; when enabled, `maskAllInputs: true` masks every input value. `input[type="password"]`, payment cards (`autocomplete^="cc-"`), OTP inputs (`autocomplete="one-time-code"`), and `[data-track-mask]` are hard-blocked; `<canvas>` is never recorded; pass `maskTextSelector` to mask page text. |
 | **Sensitive Field & URL Scrubbing** | `redactSensitiveUrl` and `stripStackUrlQuery` strip `userinfo`, path params (`;jsessionid=`), tokens, passwords, API keys, OAuth `code`, and cloud presigned signatures from page URLs, referrers, click `href`s, stack frames, API URLs, and rrweb DOM attributes; credential endpoints (`/login`, `/oauth/token`, `/captcha`, `/otp`, etc.) are hard-blocked from response-body capture. |
-| **Offline IndexedDB & Beacon Retry** | Events persist in IndexedDB across network drops and reloads with exponential backoff retry; tab hide and page unload flush via `sendBeacon` (44 KB replay unload budget). Stable `event_id` values guarantee idempotent server deduplication. |
 | **Supply-Chain Provenance** | Released to npm via OIDC Trusted Publishing (`npm publish --provenance` / Sigstore attestation) with a CycloneDX 1.6 SBOM on every GitHub Release; continuously scanned by `osv-scanner`, `pnpm audit`, and `gitleaks`. |
 
 > `appKey` is visible in browser code and only identifies the application — never treat it as a secret. See [Privacy & Compliance](https://mugsun.com/en/track/privacy) for the full checklist.
+
+## Offline queue and replay limits
+
+- **Events.** The queue defaults to **500 events** (`queueCapacity`) and
+  **24 hours** (`queueMaxAge` in milliseconds). Expired events are dropped; on
+  overflow, stable `v1.0.0` evicts the oldest event (FIFO), while `main` first
+  evicts events accepted by `sendBeacon` but not yet acknowledged. Retries use
+  exponential backoff and keep the same `event_id` for server-side deduplication.
+- **Persistence.** The browser SDK uses IndexedDB when available. Without it,
+  pending events stay in memory and disappear on reload or close. On tab hide
+  or `pagehide` the SDK tries `sendBeacon`. Queuing a beacon does not confirm
+  receipt by the server.
+- **Replay.** On `pagehide`, final replay requests share a **44 KB** budget
+  (44 × 1,024 bytes of encoded request bodies in total). Chunks that do not
+  fit can be dropped. Replay data in memory cannot be recovered after closing
+  the page. Delivery is best effort.
+
+### Upgrading from `v1.0.0` to `main` (unreleased)
+
+Stable `v1.0.0` uses IndexedDB v1. On `main`, [IndexedDB v3](./src/adapters.ts)
+keeps `mst-track` and isolates queues by `appKey` and `storagePrefix`.
+A queue can claim a legacy row without a prefix only if its saved anonymous
+identity matches the event's `distinct_id`. Unclaimed rows are skipped.
+Withdrawing consent under any prefix clears that app's unclaimed rows.
+
+On `main`, events and replay share a **64 KiB** page budget at unload.
+The 44 KB replay cap counts toward that total. A replay may have less room
+if event uploads have already used part of the budget.
 
 ## Data Flow Architecture
 
@@ -176,7 +239,18 @@ flowchart LR
     console -->|"Queries & Replay"| api
 ```
 
-Analytics records are stored in a dedicated `mugsun_track` database isolated from business tables so high-volume ingestion never competes with transactional workloads.
+### Server database compatibility for `mugsun_track`
+
+The six SQL dialects supported by `mugsun-boot` apply to the **main business
+database**. The server's analytics module has separate database requirements.
+The recommended default is a **dedicated PostgreSQL** database
+named `mugsun_track`.
+
+If the main database uses a domestic Xinchuang engine or another engine
+unsupported by the analytics module, configure a separate supported data
+source for analytics or disable the server-side analytics module.
+The browser SDK connects only to HTTP endpoints. Configure the data source
+on the server.
 
 ## Local Development & Scope
 

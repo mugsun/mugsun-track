@@ -710,7 +710,8 @@ it('浏览器入口共用卸载预算，同页撤回取消另一实例在途请�
     await b.flush()
     b.track('v1')
     const sending = b.flush()
-    expect(signal?.aborted).toBe(false)
+    // 有 Web Locks 时首次建会话是异步的，等 fetch 启动再撤回。
+    await vi.waitFor(() => expect(signal?.aborted).toBe(false))
     a.optOut()
     expect(signal?.aborted).toBe(true)
     expect(await sending).toBe(false)
